@@ -1,19 +1,29 @@
-// png-squeeze-01-v7 — lossless PNG re-encoder for 1280x720 screenshots.
-// v7 changes vs v6 (all measured on the kit practice set, 1 CPU, this VM):
-//   * Corrected sub-lengths: code TOPS, not bases (v6's SUB1 for L=100 was 99,
-//     same code as 100 hence useless; the useful shorter length is 98, the top
-//     of the code below). Plus a third sub-length. Measured: -1,193 B on big4.
-//   * K 6 -> 12 Pareto pairs per position (DP is cheap; the chain walk is the
-//     cost, and it is paid once). Measured: -1,016 B on big4, ~free in time.
-//   * Large-stream chain 128 -> 256. Measured: -1,622 B on big4.
-//   * Re-parse per part with per-part tables (3 passes), kept only when the
-//     part's bit cost drops. Measured: -322 B on big4. (Splitting alone,
-//     without re-parse, had already plateaued: depth 2 adds ~nothing.)
-//   * Chain by form: palette forms keep 1024, other small streams 512.
-//   * zlib-9 fallback only when opt looks weak (opt > 0.92 * screen z6).
-//   * CUT (measured): stale-break, hash4, hash 18/19, filter tie-breaker
-//     (zlib-6 ranks correctly under this encoder on all 8 instances).
-//   * v6 scored 738,267 live; v7 must beat it clearly to be submitted.
+// png-squeeze-01-v8 — lossless PNG re-encoder for 1280x720 screenshots.
+// v8 changes vs v7 (all measured on the kit practice set, 1 CPU, this VM):
+//   * K 12 -> 64 Pareto pairs per position. The DP is cheap; the chain walk
+//     is paid once and K only relaxes more already-collected candidates.
+//     Measured: -1,613 B on the full set (K24 -1,224; K32 -1,467; K48 -1,581;
+//     K96 -1,630 — saturating). ~free in time.
+//   * Deep chain for large RAW streams: when the winning filter choice is 0
+//     (raw bytes), the stream is pixel-aligned and the 3-byte prefix chain
+//     is long, so a 256 cap truncates it before the far long match. Chain
+//     512 for large filter-0 streams; other large streams stay 256 (their
+//     filtered residuals are less repetitive: at chain 1024, i003 -247 B and
+//     i006 -42 B vs i002 -1,089 B and i007 -1,821 B). The rule keys on the
+//     winning filter choice, NOT on instance ids, so it transfers to the
+//     scored set. Measured: -675 B on top of K24.
+//   * Re-parse passes 3 -> 5. Measured: -335 B.
+//   * Total vs v7 entry (IDAT 519,471): 517,523 (-1,948 B), score ~748,957
+//     vs v7's 745,710 (+3,247).
+//   * CUT (measured): split step 4K/2K (-219 B but +2-3 s CPU), chain 1024
+//     for all small streams (-555 B but ~+2 s), adaptive chain (loses
+//     0.26-1.59 B per ms saved), hash4 (worse bytes AND slower), brute
+//     filter level 1 vs 4 (~0.5 s saved), P5 (-306 B for +2 s). Stream
+//     confirmed optimal: under zopfli-1 filter 0 wins i007 by 14k B and
+//     i002 by 755 B over the next choice; under this encoder filter 0 beats
+//     brute by 630 B on i002 and 13,870 B on i007.
+//   * v7 scored 745,710 local (submitted live 27 Nov, grading); v8 must
+//     beat it clearly to be submitted.
 
 // make.fun bounty "Squeeze screenshots into the smallest PNG, 27 November
 // 2026". Node 22, no dependencies, no I/O outside /input, /output, /bot and
@@ -1348,7 +1358,7 @@ function squeezeImage(rgba, width, height) {
       const screen = deflateSync(filtered, SCREEN_OPTS).length;
       const size = screen + overhead;
       if (best === null || size < best.size) {
-        best = { form, filtered, size };
+        best = { form, filtered, size, choice };
         bestScreen = screen;
       }
     }
@@ -1356,22 +1366,28 @@ function squeezeImage(rgba, width, height) {
   let idat = null;
   if (optimalBytesUsed + best.filtered.length <= OPTIMAL_BYTE_BUDGET) {
     optimalBytesUsed += best.filtered.length;
-    // Chain budget (measured): deep chain for large streams (256), deeper
-    // for small ones — palette forms keep 1024 (flat runs need far matches),
-    // other small streams drop to 512 (saves ~2.7 s for ~580 B on practice).
+    // Chain budget (measured): the chain walk is the bottleneck and the
+    // quality limiter. Large streams whose winning filter is 0 (raw bytes:
+    // pixel-aligned repeats live far apart in the stream, so the 3-byte
+    // prefix chain is long and a 256 cap truncates it before the far long
+    // match) get 512; other large streams stay at 256 (their filtered
+    // residuals are less repetitive, chain 512 gains ~nothing there).
+    // Small streams keep the v7 policy (palette 1024, other 512).
     const small = best.filtered.length <= 1048576;
-    const maxChain = small ? (best.form.colourType === 3 ? 1024 : 512) : 256;
+    const maxChain = small
+      ? (best.form.colourType === 3 ? 1024 : 512)
+      : (best.choice === 0 ? 512 : 256);
     const opt = deflateV6(best.filtered, {
       hashBits: 17,
       maxChain,
-      K: 12,
+      K: 64,
       passes: 4,
       subLens: 3,
       splitStep: 8192,
       splitMin: 4096,
       splitDepth: 1,
       reparse: true,
-      reparsePasses: 3,
+      reparsePasses: 5,
     });
     idat = opt;
     // zlib-9 fallback only when the optimal parse looks weak: on practice
