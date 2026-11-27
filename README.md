@@ -12,11 +12,14 @@ bounty ($100 in USDC).
 and writes a smallest-possible lossless PNG to `/output/<id>/image.png`:
 it decodes the stored RGBA PNG, analyses the pixels (palette ≤ 256 colours,
 all-grey, all-opaque, single transparent key), tries candidate colour forms
-with per-row filter choices (fixed, minimum-sum, fewest-pairs, and brute
-force by real deflated row size), screens them at zlib level 6, and writes
-the winner with the smallest of several final deflates — sync level 9 and
-block-split streaming deflates (32/64/128 KiB blocks, default and filtered
-strategies). Deterministic: no clock, no randomness, no environment reads.
+with per-row filter choices (fixed, minimum-sum, and brute force by real
+deflated row size), screens them at zlib level 6, and re-encodes the winner
+with the smaller of zlib level 9 and an own optimal-parse deflate (hash-chain
+LZ77 + forward dynamic programming over literal/match choices + optimal
+Huffman tables per 128 KiB block, in the manner of zopfli), with a hybrid
+chain policy (chain 1024 for filtered streams ≤ 1 MiB, 256 above) and a
+24 MB optimal-parse byte budget across the set. Deterministic: no clock,
+no randomness, no environment reads.
 
-Local practice-set score: **710,710** (house fixed-paeth baseline 420,399),
-8/8 answered, ~21 s for the set, byte-identical across runs.
+Local practice-set score: **717,637** (house fixed-paeth baseline 420,399),
+8/8 answered, ~37 s for the set, byte-identical across runs.
