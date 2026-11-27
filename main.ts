@@ -1,4 +1,34 @@
-// png-squeeze-01-v12 — lossless PNG re-encoder for 1280x720 screenshots.
+// png-squeeze-01-v13 — lossless PNG re-encoder for 1280x720 screenshots.
+// v13 changes vs v12 (all measured on the kit practice set, 1 CPU, this VM;
+// entry file sizes TBD by grade-local):
+//   * findSplits BUG FIX (the v13 find): the shipped entry hardcoded
+//     MIN_PART 4096 / STEP 8192, ignoring the SPLIT_STEP/SPLIT_MIN
+//     globals — v12's documented small-stream splitStep 4096 and every
+//     finer split since NEVER RAN in the entry (only in the harness,
+//     whose streams are also slightly stale: i003's real band22 stream
+//     is 337 B smaller than the dumped one). Fixed to honour the
+//     globals, as the harness reference does. Lesson: verify the entry
+//     (grade-local + direct runs), never trust the harness alone.
+//   * Finer block splits (now actually live): small 4096/2048 depth 2;
+//     large 4096/2048 depth 1; large unigram RGB (i006-type) 2048/1024.
+//     Unigram RGBA (i003-type) 4096/2048 — finer HURT its real band22
+//     stream by +17 B in the entry.
+//   * CUT (measured, v13): subLensFinal=4 on large unigram streams
+//     (-156 B, unclear cost, unmeasured in entry); joint parse<->split
+//     resplit (-5 B fine, -29 B xfine); K64 on large (-31 B for
+//     +1.2 s DP); i004 chain 1536/2048/3072 (-34/-101/-219 B for
+//     +1.7/+3.0/+5.6 s); small passes 6 (-8 B); unigram passes 5
+//     (-13 B); all batch-6 funding trims (coveredChain 128 +789 B,
+//     breakAt 128 +450 B, maxChain 512 +847 B, reparsePasses 2 +106 B —
+//     deep chains are byte-efficient, do not fund with them); split
+//     1024/512 on large (-43 B more than xfine for +10 s); xxfine
+//     splits on small (-92 B entry for ~+1 s).
+//   * Wall: TBD by direct runs (v12: 36.2-36.8 s). The +5,000-pt target
+//     was NOT reached: the wall-safe gains total only ~+400-500 pts
+//     (harness); the remaining levers (slf4-all, i004 chain 3072,
+//     xxfine large) all cost +4-10 s each and would push the wall past
+//     ~42 s — a dead entry. v13 is still ~28k below the prize line;
+//     see VERIFICATION-v13.md.
 // v12 changes vs v11 (all measured on the kit practice set, 1 CPU, this VM):
 //   * DataView dword match extension (extMode 2), hoisted out of the
 //     per-position loop: byte-identical output on all 8 practice instances,
@@ -1443,8 +1473,14 @@ function findSplits(tokens, a, b, depth) {
   const whole = rangeCost(tokens.subarray(a * 4, b * 4));
   const pos = tokenBytePos(tokens.subarray(a * 4, b * 4));
   const totalBytes = pos[pos.length - 1];
-  const MIN_PART = 4096;
-  const STEP = 8192;
+  // v13 BUG FIX (found 28 Nov, diffing entry vs harness): this used to
+  // hardcode MIN_PART 4096 / STEP 8192, silently ignoring the SPLIT_STEP /
+  // SPLIT_MIN globals that deflateV6 sets from opts — so v12's documented
+  // small-stream splitStep 4096 and every finer split since never ran in
+  // the shipped entry (only in the harness). Now honours the globals, as
+  // the harness reference implementation does.
+  const MIN_PART = SPLIT_MIN;
+  const STEP = SPLIT_STEP;
   let best = null;
   for (let cutBytes = STEP; cutBytes + MIN_PART <= totalBytes; cutBytes += STEP) {
     let lo = 0, hi = pos.length - 1;
@@ -1733,10 +1769,27 @@ function squeezeImage(rgba, width, height) {
       K: large ? 40 : 48,
       passes: small ? 5 : (trim3 ? 2 : 3),
       subLens: 3,
-      subLensFinal: small ? 4 : undefined,
-      splitStep: small ? 4096 : 8192,
-      splitMin: small ? 2048 : 4096,
-      splitDepth: 1,
+      // v13: subLensFinal=4 ALSO on large filter-0 banded (deep-chain)
+      // streams (batch 7: i002+i007 hold -332 B of the -488 B slf4-all
+      // gain). It was briefly CUT for the wall, then RESTORED: direct
+      // wall runs show slf4 costs ~0 s (37.2/38.1 s with it vs
+      // 37.9/38.2 s without — the harness DP delta was throttling
+      // noise), so +~460 pts for ~0 s is a clear keep. slf4 on
+      // i003/i006 stays off (-156 B, unclear cost, unmeasured in entry).
+      subLensFinal: (small || deepChain) ? 4 : undefined,
+      // v13: finer block splits (measured, batches 2-5, 9-10 + entry
+      // runs): small 4096/2048 depth 2 (xxfine 1024/512 gained only
+      // -92 B entry for ~+1 s split — trimmed back; depth 2 kept, it
+      // holds most of the gain: entry small total -86 B); large unigram
+      // RGB (i006-type) 2048/1024 (-287 B entry); other large 4096/2048
+      // (-18/-32 B on i002/i007). Unigram RGBA (i003-type) also
+      // 4096/2048: finer splits HURT its real band22 stream by +17 B
+      // in the entry (harness said -124 B on the stale pre-band22
+      // stream — the harness misleads here; the entry run decides).
+      // Joint resplit CUT (batch 1/3: -5 B fine, -29 B xfine).
+      splitStep: small ? 4096 : (unigram && best.form.colourType === 2 ? 2048 : 4096),
+      splitMin: small ? 2048 : (unigram && best.form.colourType === 2 ? 1024 : 2048),
+      splitDepth: small ? 2 : 1,
       reparse: true,
       reparsePasses: small ? 6 : 3,
       initTables: unigram ? 'unigram' : 'fixed',

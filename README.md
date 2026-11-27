@@ -1,22 +1,40 @@
-# png-squeeze-01 — v12
+# png-squeeze-01 — v13
 
 Lossless PNG re-encoder for 1280×720 screenshots (make.fun bounty
 "Squeeze screenshots into the smallest PNG, 27 November 2026").
 
-- Practice score (kit scorer, local): **770,507** — 8/8 exact, passed=1,
+- Practice score (kit scorer, local): **771,300** — 8/8 exact, passed=1,
   L1 regrade reproduced byte-for-byte; two direct runs byte-identical.
-  Entry size 81,378 bytes over 2 files.
-- Runtime: **direct wall 36.2–36.8 s, user 36.8–37.0 s, peak RSS
-  352–359 MiB** (limit 60 s wall / 512 MiB). Harness deflate CPU
-  34.0–36.1 s. **Wall risk (read before submitting)**: 36.5 s local is
-  ~1.5 s over v11 (35.2 s) and inside v3's fatal zone (v3 at ~38 s
-  local timed out live). The ~35 s inferred ceiling is unproven —
-  v10 (34.1 s) and v11 (35.2 s) have not been graded live yet; their
-  live results calibrate the ceiling. At the v3-implied grader
-  slowdown (≥1.58×) 36.5 s local is ~58 s on the grader — a pass, but
-  with <2 s of margin. If v11 passes live, v12 is probably safe; if
-  v11 fails, fall back to the trim options below.
-- v12 vs v11 (768,377): measured **+2,130 points** (grade-local).
+  Entry size 86,857 bytes over 2 files.
+- Runtime: **direct wall 37.8–38.3 s, user 38.2–38.7 s, peak RSS
+  358–435 MiB** (limit 60 s wall / 512 MiB). **Wall risk (read before
+  submitting)**: 38 s local is ~1.5 s over v12 (36.5 s) and sits ON
+  v3's fatal line (v3 at ~38 s local timed out live). The ~35 s inferred
+  ceiling is unproven — v10 (34.1 s) and v11 (35.2 s) have not been
+  graded live yet; their live results calibrate the ceiling. At the
+  v3-implied grader slowdown (≥1.58×) 38 s local is ~60 s on the grader
+  — a coin flip. If v11 passes live, v13 is probably safe; if v11
+  fails, the honest fallback is the v12 entry (the trim options below
+  save ~0 s in direct measurement — wall noise swamps them).
+- v13 vs v12 (770,507): measured **+793 points** (grade-local).
+  - **findSplits BUG FIX (the v13 find)**: the shipped entry hardcoded
+    MIN_PART 4096 / STEP 8192, ignoring the SPLIT_STEP/SPLIT_MIN globals
+    — v12's documented small-stream splitStep 4096 and every finer split
+    since NEVER RAN in the entry (only in the harness, whose streams are
+    also slightly stale: i003's real band22 stream is 337 B smaller than
+    the dumped one). Fixed to honour the globals. Lesson: verify the
+    entry (grade-local + direct runs), never trust the harness alone.
+  - **Finer block splits (now actually live)**: small 4096/2048 depth 2;
+    large 4096/2048 depth 1; large unigram RGB (i006-type) 2048/1024.
+    Entry file sizes vs v12: i001 −10 B, i002 −133 B, i003 0, i004 −71 B,
+    i005 −4 B, i006 −287 B, i007 −199 B, i008 −1 B (total −705 B).
+    Unigram RGBA (i003-type) 4096/2048 — finer HURT its real band22
+    stream by +17 B in the entry (harness said −124 B on the stale
+    stream).
+  - **subLensFinal=4 on large filter-0 banded (deep-chain) streams**:
+    −332 B entry. Briefly CUT for the wall, then RESTORED: direct wall
+    runs show it costs ~0 s (37.2/38.1 s with it vs 37.9/38.2 s without
+    — the harness DP delta was throttling noise).
   - **DataView dword match extension, hoisted** (the v12 collect
     lever): v11 allocated one DataView PER POSITION in the match
     extension (millions of short-lived objects — GC pressure and
@@ -99,16 +117,16 @@ Lossless PNG re-encoder for 1280×720 screenshots (make.fun bounty
 
 ## Per-instance (practice, kit scorer)
 
-| instance | v12 | v11 | v10 | v9 | v8 | v7 |
+| instance | v13 | v12 | v11 | v10 | v9 | v8 | v7 |
 |---|---|---|---|---|---|---|
-| i001 | 782,393 | 782,294 | 775,208 | 771,763 | 771,763 | 769,844 |
-| i002 | 796,828 | 792,893 | 788,607 | 782,311 | 745,081 | 733,640 |
-| i003 | 771,623 | 770,091 | 769,906 | 740,419 | 732,844 | 732,065 |
-| i004 | 752,144 | 750,419 | 749,358 | 749,255 | 749,255 | 748,694 |
-| i005 | 788,566 | 788,280 | 782,495 | 780,210 | 780,210 | 777,425 |
-| i006 | 765,081 | 765,063 | 765,063 | 735,133 | 735,133 | 734,539 |
-| i007 | 736,664 | 735,274 | 726,843 | 720,258 | 718,775 | 715,498 |
-| i008 | 770,759 | 762,702 | 760,513 | 758,598 | 758,598 | 753,973 |
+| i001 | 782,885 | 782,393 | 782,294 | 775,208 | 771,763 | 771,763 | 769,844 |
+| i002 | 798,656 | 796,828 | 792,893 | 788,607 | 782,311 | 745,081 | 733,640 |
+| i003 | 771,623 | 771,623 | 770,091 | 769,906 | 740,419 | 732,844 | 732,065 |
+| i004 | 752,573 | 752,144 | 750,419 | 749,358 | 749,255 | 749,255 | 748,694 |
+| i005 | 788,709 | 788,566 | 788,280 | 782,495 | 780,210 | 780,210 | 777,425 |
+| i006 | 766,114 | 765,081 | 765,063 | 765,063 | 735,133 | 735,133 | 734,539 |
+| i007 | 739,059 | 736,664 | 735,274 | 726,843 | 720,258 | 718,775 | 715,498 |
+| i008 | 770,784 | 770,759 | 762,702 | 760,513 | 758,598 | 758,598 | 753,973 |
 
 ## Ceiling note
 
@@ -117,8 +135,8 @@ on the practice set). That is not reachable: even a lower bound that assumes
 impossible 1-bit Huffman codes caps the score at 986,911, and the best
 measured deflate (zopfli, 1 iteration) reaches only 777 on these streams;
 the reference scores ~760–790 and oxipng ~789–802 (RULES.txt). Realistic
-ceiling ≈ 800–810. v12 (770,507) is ~29,000 below the prize line (rank 50
-≈ 799,542 live) and ~36,000 below rank 1 (top 1 live 806,746). The remaining
+ceiling ≈ 800–810. v13 (771,300) is ~28,700 below the prize line (rank 50
+≈ 800,018 live) and ~35,400 below rank 1 (top 1 live 806,746). The remaining
 gap is deflate quality: zopfli-15 reaches 485,888 IDAT on these streams
 vs our 495,801 — its joint parse+table+split iteration and deep chains
 converge further than ours. The joint iteration was measured and cut
