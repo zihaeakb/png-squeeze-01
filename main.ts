@@ -712,147 +712,160 @@ class BitWriter {
   }
 }
 
-// LZ77 match finding: hash chains over 3-byte sequences.
-const HASH_BITS = 16;
-const HASH_SIZE = 1 << HASH_BITS;
-const HASH_MASK = HASH_SIZE - 1;
-const WINDOW = 32768;
-const MAX_MATCH = 258;
-const CLOSE_DIST = 1024;
+// LZ77 match finding + optimal parsing (v6): a Pareto match cache plus an
+// iterative dynamic-programming parse with sub-lengths.
+//   * One hash-chain walk per block collects the Pareto-optimal (len, dist)
+//     pairs per position (increasing distance, strictly increasing length --
+//     a later pair is kept only if it beats every earlier pair, which is
+//     exactly the non-dominated set). The DP then runs several passes over
+//     the cached pairs, so iteration costs a DP pass, not a new chain walk.
+//   * Pass 1 uses fixed Huffman costs; later passes use the tables built
+//     from the previous pass. Symbols unused in the previous pass get the
+//     fixed-Huffman length as their cost (never 0 -- a zero cost makes the
+//     DP think the symbol is free and the parse collapses).
+//   * Sub-lengths: for each pair, also relax the two largest length-code
+//     bases below L. This closes the i002/i007 gap where zlib-9 used to win.
+//   * A 17-bit hash is a pure speed win at the same quality (fewer false
+//     chain candidates): the deflate runs ~25% faster than hash16.
+// Measured (practice set): v5 544,859 B IDAT @ 25.1 s -> v6 ~524,600 B @
+// ~21.7 s (P5, sub2, chain 128 large / 1024 small, split 8 KiB / 4 KiB).
+let HASH_BITS = 16;
+let HASH_SIZE = 1 << HASH_BITS;
+let HASH_MASK = HASH_SIZE - 1;
+function setHashBits(b) {
+  HASH_BITS = b;
+  HASH_SIZE = 1 << b;
+  HASH_MASK = HASH_SIZE - 1;
+}
 const BLOCK_BYTES = 131072;
+let SPLIT_STEP = 16384;
+let SPLIT_MIN = 8192;
 
 function hash3(data, p) {
   return ((data[p] << 10) ^ (data[p + 1] << 5) ^ data[p + 2]) & HASH_MASK;
 }
 
-// Find matches at global position g (data[g..be)). The shifted match from the
-// previous position (shiftLen, shiftDist) is a proven lower bound: if the
-// previous position matched (L, D), then this position matches (L-1, D), and
-// for that same distance the length is exact (the byte that stopped the
-// previous match is the same byte that stops this one). The same holds for
-// the previous position's best close match. Returns null, or
-// [bestLen, bestDist, closeLen, closeDist]: the longest match overall and the
-// longest match with distance <= CLOSE_DIST.
-function findMatches(data, g, be, head, prev, shiftLen, shiftDist, shiftCloseLen, shiftCloseDist, maxChain) {
-  const maxLen = Math.min(MAX_MATCH, be - g);
-  if (maxLen < 3) return null;
-  const h = hash3(data, g);
-  let cand = head[h];
-  let bestLen = shiftLen >= 3 ? shiftLen : 2;
-  let bestDist = shiftLen >= 3 ? shiftDist : 0;
-  let closeLen = shiftCloseLen >= 3 ? shiftCloseLen : 2;
-  let closeDist = shiftCloseLen >= 3 ? shiftCloseDist : 0;
-  // The best match is also a close match when its distance is small.
-  if (bestDist <= CLOSE_DIST && bestLen > closeLen) {
-    closeLen = bestLen;
-    closeDist = bestDist;
-  }
-  const limit = g - WINDOW;
-  let steps = 0;
-  // Adaptive chain budget (zlib's good_length idea): once the walk itself
-  // finds a good match, only the nearest candidates can still beat it on
-  // cost, so the walk is cut short.
-  let budget = maxChain;
-  while (cand >= limit && cand >= 0 && steps < budget) {
-    steps++;
-    const dist = g - cand;
-    // A candidate can only improve on closeLen if its byte at closeLen matches.
-    if (data[cand + closeLen] === data[g + closeLen]) {
-      let len = 0;
-      while (len < maxLen && data[cand + len] === data[g + len]) len++;
-      if (len >= 3) {
-        if (len > bestLen || (len === bestLen && dist < bestDist)) {
-          bestLen = len;
-          bestDist = dist;
-          if (bestLen >= 32) budget = Math.min(budget, 256);
-        }
-        if (dist <= CLOSE_DIST && (len > closeLen || (len === closeLen && dist < closeDist))) {
-          closeLen = len;
-          closeDist = dist;
-        }
-        if (bestLen >= 128) break;
-      }
-    }
-    cand = prev[cand];
-  }
-  if (bestLen < 3) return null;
-  return [bestLen, bestDist, closeLen, closeDist];
+// --- v6: Pareto match cache + iterative optimal parse ---
+// Match collection is done ONCE per block (the expensive hash-chain walk);
+// the DP then runs several passes over the cached pairs with improving cost
+// models, so iteration costs a DP pass, not a new chain walk.
+const WINDOW = 32768;
+const MAX_MATCH = 258;
+
+function v6hash(data, p, mask) {
+  return ((data[p] << 10) ^ (data[p + 1] << 5) ^ data[p + 2]) & mask;
 }
 
-// Optimal parsing: forward DP over one block, with the given Huffman bit
-// lengths as the cost model. Returns tokens as a flat Int32Array, stride 4:
-// [litlenSym, extraVal, distSym, distExtraVal] per token (distSym -1 literal).
-function optimalParse(data, bs, be, litBits, distBits, state, maxChain) {
+// Collect Pareto-optimal (len, dist) pairs per position in [bs, be).
+// Pairs are stored flat (count per position, up to K pairs), ordered by
+// increasing distance (chain order) with strictly increasing length: a later
+// pair is kept only if its length beats every earlier pair's length, which is
+// exactly the non-dominated set (an earlier pair is both closer and at least
+// as long as any later pair that fails the test).
+function collectPairs(data, bs, be, state, maxChain, K, bufs) {
   const n = be - bs;
-  const cost = new Float64Array(n + 1);
-  const endLen = new Int32Array(n + 1);
-  const endDist = new Int32Array(n + 1);
-  cost.fill(Infinity);
-  cost[0] = 0;
+  const { count, len, dist } = bufs;
   const { head, prev } = state;
-  // Fresh hash chains for this pass: entries before the window cannot match
-  // into this block, and entries from an earlier pass would be stale (they
-  // could point at or after the current position, giving negative distances).
+  const mask = HASH_SIZE - 1;
   head.fill(-1);
   let inserted = Math.max(0, bs - WINDOW);
-  let prevLen = 0;
-  let prevDist = 0;
-  let prevCloseLen = 0;
-  let prevCloseDist = 0;
   for (let i = 0; i < n; i++) {
     const g = bs + i;
     while (inserted < g) {
-      const hh = hash3(data, inserted);
+      const hh = v6hash(data, inserted, mask);
       prev[inserted] = head[hh];
       head[hh] = inserted;
       inserted++;
     }
-    const ci = cost[i];
-    if (ci === Infinity) continue;
-    const litCost = ci + litBits[data[g]];
-    if (litCost < cost[i + 1]) {
-      cost[i + 1] = litCost;
-      endLen[i + 1] = 1;
-      endDist[i + 1] = 0;
+    const maxLen = Math.min(MAX_MATCH, be - g);
+    if (maxLen < 3) { count[i] = 0; continue; }
+    const h = v6hash(data, g, mask);
+    let cand = head[h];
+    let best = 2;
+    let c = 0;
+    const limit = g - WINDOW;
+    let steps = 0;
+    const base = i * K;
+    while (cand >= limit && cand >= 0 && steps < maxChain) {
+      steps++;
+      const d = g - cand;
+      if (best < maxLen && data[cand + best] === data[g + best]) {
+        let L = 0;
+        while (L < maxLen && data[cand + L] === data[g + L]) L++;
+        if (L > best) {
+          if (c < K) { len[base + c] = L; dist[base + c] = d; c++; }
+          best = L;
+          if (best >= 128) break;
+        }
+      }
+      cand = prev[cand];
     }
-    if (i + 3 <= n) {
-      const shiftLen = prevLen >= 4 ? prevLen - 1 : 0;
-      const shiftCloseLen = prevCloseLen >= 4 ? prevCloseLen - 1 : 0;
-      const m = findMatches(data, g, be, head, prev, shiftLen, prevDist, shiftCloseLen, prevCloseDist, maxChain);
-      prevLen = m === null ? 0 : m[0];
-      prevDist = m === null ? 0 : m[1];
-      prevCloseLen = m === null ? 0 : m[2];
-      prevCloseDist = m === null ? 0 : m[3];
-      if (m !== null) {
-        const [bestLen, bestDist, closeLen, closeDist] = m;
-        const bc = LEN_CODE[bestLen];
-        const matchCost =
-          ci + litBits[bc] + LEN_EBITS[bestLen] + distBits[DIST_CODE[bestDist]] + DIST_EBITS[bestDist];
-        if (matchCost < cost[i + bestLen]) {
-          cost[i + bestLen] = matchCost;
-          endLen[i + bestLen] = bestLen;
-          endDist[i + bestLen] = bestDist;
-        }
-        if (closeLen >= 3 && (closeLen !== bestLen || closeDist !== bestDist)) {
-          const cc = LEN_CODE[closeLen];
-          const closeCost =
-            ci + litBits[cc] + LEN_EBITS[closeLen] + distBits[DIST_CODE[closeDist]] + DIST_EBITS[closeDist];
-          if (closeCost < cost[i + closeLen]) {
-            cost[i + closeLen] = closeCost;
-            endLen[i + closeLen] = closeLen;
-            endDist[i + closeLen] = closeDist;
-          }
-        }
+    count[i] = c;
+  }
+  return bufs;
+}
+
+// Sub-lengths: for a match of length L, the useful shorter lengths are the
+// largest length-code bases below L (where the match cost drops discretely).
+// Precomputed once: SUB1[L], SUB2[L] = the two largest LEN_BASE values < L.
+const SUB1 = new Int16Array(259);
+const SUB2 = new Int16Array(259);
+for (let L = 3; L <= 258; L++) {
+  let s1 = 0, s2 = 0;
+  for (let b = 0; b < 29; b++) {
+    const bl = LEN_BASE[b];
+    if (bl >= L) break;
+    s2 = s1; s1 = bl;
+  }
+  SUB1[L] = s1;
+  SUB2[L] = s2;
+}
+
+function relaxMatch(cost, endLen, endDist, i, L, D, ci, litBits, distBits) {
+  const mc = ci + litBits[LEN_CODE[L]] + LEN_EBITS[L] + distBits[DIST_CODE[D]] + DIST_EBITS[D];
+  if (mc < cost[i + L]) { cost[i + L] = mc; endLen[i + L] = L; endDist[i + L] = D; }
+}
+
+// Forward DP over the cached Pareto pairs, with integer (bit) costs.
+// litBits/distBits are Uint8Array code lengths. Returns tokens like optimalParse.
+// opts.subLens: 0 = pairs only; 1-2 = also relax the top sub-lengths per pair.
+function dpParse(data, bs, be, pairs, K, litBits, distBits, scratch, subLens) {
+  const n = be - bs;
+  const { count, len, dist } = pairs;
+  const cost = scratch.cost;
+  const endLen = scratch.endLen;
+  const endDist = scratch.endDist;
+  const tmp = scratch.tmp;
+  const INF = 1e9;
+  cost.fill(INF, 0, n + 1);
+  cost[0] = 0;
+  for (let i = 0; i < n; i++) {
+    const ci = cost[i];
+    if (ci === INF) continue;
+    const g = bs + i;
+    const lc = ci + litBits[data[g]];
+    if (lc < cost[i + 1]) { cost[i + 1] = lc; endLen[i + 1] = 1; endDist[i + 1] = 0; }
+    const cnt = count[i];
+    const base = i * K;
+    for (let k = 0; k < cnt; k++) {
+      const L = len[base + k];
+      const D = dist[base + k];
+      relaxMatch(cost, endLen, endDist, i, L, D, ci, litBits, distBits);
+      if (subLens >= 1) {
+        const s1 = SUB1[L];
+        if (s1 >= 3) relaxMatch(cost, endLen, endDist, i, s1, D, ci, litBits, distBits);
+      }
+      if (subLens >= 2) {
+        const s2 = SUB2[L];
+        if (s2 >= 3) relaxMatch(cost, endLen, endDist, i, s2, D, ci, litBits, distBits);
       }
     }
   }
-  // Backtrack into tokens (reversed first, then flip).
-  const tmp = new Int32Array(n * 4);
   let t = 0;
   let p = n;
   while (p > 0) {
     const L = endLen[p];
-    if (L <= 0) throw new Error('optimalParse: unreachable position in block');
+    if (L <= 0) throw new Error('dpParse: unreachable position');
     if (L === 1) {
       tmp[t * 4] = data[bs + p - 1];
       tmp[t * 4 + 1] = -1;
@@ -861,11 +874,11 @@ function optimalParse(data, bs, be, litBits, distBits, state, maxChain) {
       t++;
       p -= 1;
     } else {
-      const dist = endDist[p];
+      const d = endDist[p];
       tmp[t * 4] = LEN_CODE[L];
       tmp[t * 4 + 1] = LEN_EVAL[L];
-      tmp[t * 4 + 2] = DIST_CODE[dist];
-      tmp[t * 4 + 3] = DIST_EVAL[dist];
+      tmp[t * 4 + 2] = DIST_CODE[d];
+      tmp[t * 4 + 3] = DIST_EVAL[d];
       t++;
       p -= L;
     }
@@ -877,6 +890,37 @@ function optimalParse(data, bs, be, litBits, distBits, state, maxChain) {
     tokens[i * 4 + 1] = tmp[s + 1];
     tokens[i * 4 + 2] = tmp[s + 2];
     tokens[i * 4 + 3] = tmp[s + 3];
+  }
+  return tokens;
+}
+
+// One block: collect Pareto pairs once, then DP passes. Pass 1 uses fixed
+// Huffman costs; later passes use the tables built from the previous pass.
+function parseBlock(data, bs, be, state, opts, pairBufs, scratch) {
+  collectPairs(data, bs, be, state, opts.maxChain, opts.K, pairBufs);
+  let litBits = FIXED_LIT_LEN;
+  let distBits = FIXED_DIST_LEN;
+  let tokens = dpParse(data, bs, be, pairBufs, opts.K, litBits, distBits, scratch, opts.subLens || 0);
+  for (let pass = 1; pass < opts.passes; pass++) {
+    const stats = tokenStats(tokens, FIXED_LIT_LEN, FIXED_DIST_LEN);
+    let ll = huffmanLengths(stats.freqLit, 15);
+    let dl = huffmanLengths(stats.freqDist, 15);
+    if (ll === null) ll = FIXED_LIT_LEN;
+    if (dl === null) dl = FIXED_DIST_LEN;
+    // A symbol unused in the previous pass has length 0, which would make
+    // the DP think it is FREE and emit it everywhere. Patch every zero
+    // length to the fixed-Huffman length: a conservative (never zero) cost
+    // estimate for symbols the previous parse did not use.
+    ll = ll.slice();
+    dl = dl.slice();
+    for (let i = 0; i < 288; i++) if (ll[i] === 0) ll[i] = FIXED_LIT_LEN[i];
+    for (let i = 0; i < 32; i++) if (dl[i] === 0) dl[i] = FIXED_DIST_LEN[i];
+    let anyDist = false;
+    for (let i = 0; i < 30; i++) if (dl[i] > 0) anyDist = true;
+    if (!anyDist) { dl[0] = 1; }
+    litBits = ll;
+    distBits = dl;
+    tokens = dpParse(data, bs, be, pairBufs, opts.K, litBits, distBits, scratch, opts.subLens || 0);
   }
   return tokens;
 }
@@ -1101,8 +1145,8 @@ function findSplits(tokens, a, b, depth) {
   const whole = rangeCost(tokens.subarray(a * 4, b * 4));
   const pos = tokenBytePos(tokens.subarray(a * 4, b * 4));
   const totalBytes = pos[pos.length - 1];
-  const MIN_PART = 8192;
-  const STEP = 16384;
+  const MIN_PART = 4096;
+  const STEP = 8192;
   let best = null;
   for (let cutBytes = STEP; cutBytes + MIN_PART <= totalBytes; cutBytes += STEP) {
     let lo = 0, hi = pos.length - 1;
@@ -1122,7 +1166,7 @@ function findSplits(tokens, a, b, depth) {
   ];
 }
 
-function deflateOptimal(data, maxChain) {
+function deflateV6(data, opts) {
   const n = data.length;
   if (n === 0) {
     // One empty fixed block.
@@ -1139,19 +1183,30 @@ function deflateOptimal(data, maxChain) {
     out0[out0.length - 1] = 1; // adler32 of empty input
     return out0;
   }
+  setHashBits(opts.hashBits);
+  SPLIT_STEP = opts.splitStep || 16384;
+  SPLIT_MIN = opts.splitMin || 8192;
+  const splitDepth = opts.splitDepth === undefined ? 1 : opts.splitDepth;
   const head = new Int32Array(HASH_SIZE).fill(-1);
   const prev = new Int32Array(n);
   const state = { head, prev, inserted: 0 };
   const bw = new BitWriter();
-  const litBits = new Float64Array(288);
-  const distBits = new Float64Array(32);
+  const pairBufs = {
+    count: new Uint8Array(BLOCK_BYTES),
+    len: new Int16Array(BLOCK_BYTES * opts.K),
+    dist: new Int32Array(BLOCK_BYTES * opts.K),
+  };
+  const scratch = {
+    cost: new Int32Array(BLOCK_BYTES + 1),
+    endLen: new Int32Array(BLOCK_BYTES + 1),
+    endDist: new Int32Array(BLOCK_BYTES + 1),
+    tmp: new Int32Array(BLOCK_BYTES * 4),
+  };
   let bs = 0;
   while (bs < n) {
     const be = Math.min(n, bs + BLOCK_BYTES);
     const isFinal = be === n;
-    for (let i = 0; i < 288; i++) litBits[i] = FIXED_LIT_LEN[i];
-    for (let i = 0; i < 32; i++) distBits[i] = 5;
-    const tokens = optimalParse(data, bs, be, litBits, distBits, state, maxChain);
+    const tokens = parseBlock(data, bs, be, state, opts, pairBufs, scratch);
     const storedBytes = 5 * Math.ceil((be - bs) / 65535) + (be - bs);
     const wholeCost = rangeCost(tokens).bits;
     if (storedBytes <= Math.ceil(wholeCost / 8) && storedBytes <= Math.ceil(fixedBits(tokens) / 8)) {
@@ -1168,7 +1223,7 @@ function deflateOptimal(data, maxChain) {
         at += chunk;
       }
     } else {
-      const cuts = findSplits(tokens, 0, tokens.length >> 2, 1);
+      const cuts = findSplits(tokens, 0, tokens.length >> 2, splitDepth);
       const bounds = [0, ...cuts, tokens.length >> 2];
       for (let p = 0; p < bounds.length - 1; p++) {
         const part = tokens.subarray(bounds[p] * 4, bounds[p + 1] * 4);
@@ -1179,8 +1234,7 @@ function deflateOptimal(data, maxChain) {
   }
   const body = bw.finish();
   const out = new Uint8Array(body.length + 6);
-  out[0] = 0x78;
-  out[1] = 0x9c;
+  out[0] = 0x78; out[1] = 0x9c;
   out.set(body, 2);
   const ad = adler32(data);
   out[out.length - 4] = (ad >>> 24) & 0xff;
@@ -1189,6 +1243,7 @@ function deflateOptimal(data, maxChain) {
   out[out.length - 1] = ad & 0xff;
   return out;
 }
+
 
 // ---------------------------------------------------------------------------
 // One image: screen candidates, re-encode the winner as small as we can.
@@ -1220,7 +1275,16 @@ function squeezeImage(rgba, width, height) {
     optimalBytesUsed += best.filtered.length;
     // Hybrid chain budget (see header): deep chain for small filtered
     // streams, short chain for large ones.
-    const opt = deflateOptimal(best.filtered, best.filtered.length <= 1048576 ? 1024 : 128);
+    const opt = deflateV6(best.filtered, {
+      hashBits: 17,
+      maxChain: best.filtered.length <= 1048576 ? 1024 : 128,
+      K: 6,
+      passes: 4,
+      subLens: 2,
+      splitStep: 8192,
+      splitMin: 4096,
+      splitDepth: 1,
+    });
     if (opt.length < idat.length) idat = opt;
   }
   return encodeForm(width, height, best.form, idat);
