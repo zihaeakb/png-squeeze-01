@@ -1,50 +1,73 @@
-// png-squeeze-01-v11 — lossless PNG re-encoder for 1280x720 screenshots.
-// v11 changes vs v10 (all measured on the kit practice set, 1 CPU, this VM):
-//   * subLensFinal=4 on SMALL streams only (the zopfli-1 gap lever): zopfli-1
-//     beats our parse by 600-1,100 B on small instances because it takes
-//     fewer, longer matches and uses all length-code tops as sub-lengths.
-//     Trying every sub-length on every pass (subLens=4) costs +3.2 s; using
-//     it ONLY on the final DP pass (when the tables are accurate) keeps 77%
-//     of the gain for ~40% of the time. Small only: on large streams the
-//     same lever costs +3.8 s for only -468 B (138 pts/s — small-stream bytes
-//     are worth 3-6 pts/B, large-stream bytes 0.45-1.5). Measured (small):
-//     -442 B; with passes 4/reparse 4 (below) -570 B, ~+2,015 score points.
-//   * Small-stream passes 4 + reparsePasses 4 (was 3/3): -157 B for ~+0.3 s
-//     on small streams (their DP is cheap); large streams keep 3/3.
-//   * Deep chain, funded (the corrected v10 finding): chain 1024 at 512 KiB
-//     blocks gains -1,922 B on i007 and -933 B on i002 — the v10 note's
-//     "gain lives only at 128 KiB" was WRONG (exp5 captured coveredChain
-//     BEFORE maxChain was bumped, so 99.9% of positions still walked 256).
-//     Full chain 1024 costs +8 s (unaffordable), but capping the walk at 256
-//     steps ONLY where the shifted match is already long (coveredThresh 32)
-//     keeps most of the gain: t32-c256 gives i007 -813 B, i002 -354 B for
-//     +~1.8 s (884 pts/s, the best big-stream ratio). Applied only to large
-//     filter-0 banded streams (the measured profile); uncovered positions
-//     still walk the full 1024.
-//   * Screening funding (pays for the above): 'minsum' dropped from every
-//     filter list (it never wins anywhere — loses by 2,000-14,000 B on every
-//     practice instance; it IS picked by one band of i003's band45, so the
-//     banded stream changes trivially there) and b90 is built only when the
-//     b45 gain is >= 2% of the screen (b90 won only on i002, whose b45 gain
-//     was 5.1%; i003/i007 at 0.66%/0.55% kept b45). Together ~-1.3 s.
-//   * hashBits 17 -> 18: byte-identical output on all 8 practice instances,
-//     ~4% faster collect at deep chains (fewer false hash collisions).
-//   * CUT (measured, not taken): joint parse+split iteration (re-split after
-//     reparse: -12 B for +1.8 s — split points are stable after reparse);
-//     greedy-init (+7/-44/+32/+35 B, no basin change on small streams);
-//     unigram init on small streams (+41/+1,513/+40/-1 B — hurts grey-brute);
-//     chain 4096/2048 on small streams (-1,230 B for +25 s, i004 alone +15 s);
-//     breakAt 64/96 and stale limits with deep chains (kill the gain);
-//     covered-limit thresh 64/128 at chain 256 (worse pts/s than t32-c256);
-//     subLens 2 (slower AND worse); chain 512 (only -768 B for +1.4 s);
-//     palette 'brute' filter (worse than filter 0 everywhere); brute level-1
-//     scoring (different streams, no faster); splitDepth 2 (0/-35 B).
-//   * Honest assessment (measured, kit scorer): v11 scores 768,377 local
-//     (+3,628 over v10) at user CPU 35.0-35.8 s — see VERIFICATION-v11.md
-//     for the measured wall. Still ~27k below the prize line (~795k) and ~38k
-//     below rank 1: the remaining gap is zopfli-grade joint iteration + deep
-//     chains that the wall budget does not fit.
-//     the 60 s wall cannot fund in JS.
+// png-squeeze-01-v12 — lossless PNG re-encoder for 1280x720 screenshots.
+// v12 changes vs v11 (all measured on the kit practice set, 1 CPU, this VM):
+//   * DataView dword match extension (extMode 2), hoisted out of the
+//     per-position loop: byte-identical output on all 8 practice instances,
+//     faster collect. v11 allocated one DataView PER POSITION (millions of
+//     short-lived objects — GC pressure and run-to-run CPU variance).
+//   * Small-stream chains, TRIMMED for the wall (batch 7/11): palette
+//     stays 1024 (i001/i005 are indistinguishable by every cheap metric,
+//     yet chain 2048 costs +3 s on i005 for +0.1 s on i001 — no safe
+//     discriminator, so the palette-2048 lever is CUT); grey filter-0
+//     -> 1024 (1536 kept 93% of the chain-2048 gain, but 1024 is -0.69 s
+//     cheaper and the wall needs it), grey brute -> 768 (gains 22 B AND
+//     -1.15 s vs 1024 — the K=48 cap interacts with chain depth, deeper
+//     is not monotonic). Untrimmed v12 was 40.3-41.0 s direct-run wall
+//     (v11: 35.2 s) — past the ~35 s local ceiling (v3 at ~38 s local
+//     timed out on the slower grader); the trim brings it to 36.2-36.8 s
+//     direct-run wall (user 36.8-37.0 s, RSS 352-359 MiB) — still ~1.5 s
+//     over v11, in v3's fatal zone; see the wall note below. CoveredChain
+//     follows maxChain — never lower it (long matches live at covered
+//     positions; coveredChain 512 with maxChain 2048 costs i001 +731 B).
+//   * Small-stream passes 5 + reparsePasses 6 + splitStep 4096 (was 4/4
+//     and 8192): passes 5 costs only -63 pts for -0.4 s DP (batch 11;
+//     reparse 5 saves ~0 s, kept 6); splitMin 2048.
+//   * Deep chains: breakAt 128 -> 256 (measured on i002/i007: -325/-134 B,
+//     ~free; breakAt 258/320 is byte-identical to 256 for +0-3 s — the
+//     walk already stops at the 258 max match; breakAt 96/160 kill gain).
+//   * Large K 48 -> 40: -66 B vs K32, ~same time as K48 (K32's time saving
+//     did not reproduce across processes — CPU noise on this VM is +-20%;
+//     K40 is the safe middle). K24/K16 cost too many bytes for the saving.
+//   * Large brute-RGBA (i003-type: unigram streams): passes 3 -> 2
+//     (funding: +55 B for -0.7..-1.8 s — the cheapest funding measured).
+//   * Band height 22 for large brute banded streams (i003-type): the
+//     entry tried only band heights 45 and 90. Measured with the real
+//     optimal encoder: i003 band22 -269 B vs band45 (screen agrees:
+//     106,631 < 106,916, so the screen-pick rule takes it); band22 is
+//     worse on filter-0 streams (i002 +93 B, i007 +88 B vs their winners),
+//     so it is built ONLY when the winning filter is 'brute' and banding
+//     already applies. Build cost ~0.2 s per stream.
+//   * CUT (measured, not taken): subLensFinal=4 on large streams
+//     (-504 B but +4.1 s — 139 pts/s, does not fit the wall); subLens=4
+//     on all small passes (-117 B for +0.8 s on top of passes 6 — poor
+//     ratio vs the final-pass-only subLensFinal); hashLen 4 (collect -10 s
+//     wall but +2,623 B — 3-byte matches are invisible to a 4-byte hash);
+//     hashBits 19 (byte-identical to 18, no time saving); breakAt 64/96
+//     on small streams (+1,510/+807 B — the walk stops before the long
+//     matches); coveredSkip — skipping the chain walk where the shifted
+//     match is already long (+7,975 to +11,708 B: the walk finds much
+//     longer matches at covered positions, the shift alone is not enough);
+//     level-1 screening (picks 'brute' on i002/i008 where level 6 picks
+//     filter 0 — wrong winners; the screen deflate is only ~1.1 s of
+//     the ~7 s entry overhead anyway); block 128 KiB on small (+390 B);
+//     splitStep 16384 on large (+353 B); 256 KiB blocks on i006/i007
+//     (+530/+216 B); joint-lite resplit (the v11 joint round was -12 B
+//     total — not worth a second split); K32 on small (i005 +30 B —
+//     palette streams want the pairs); stale limits (CUT twice: stale64
+//     costs +1,241/+1,304 B on i005/i008); reparsePasses 5 (no saving).
+//   * Honest assessment (measured, kit scorer): v12 grade-local 770,507
+//     (+2,130 over v11's 768,377), 8/8 exact, passed=1, L1 regrade
+//     reproduced byte-for-byte, two direct runs byte-identical. Direct
+//     wall 36.2-36.8 s (user 36.8-37.0 s) — ~1.5 s over v11 and inside
+//     v3's fatal zone, so the wall is the open risk: the ~35 s inferred
+//     ceiling is unproven (v10/v11 live results will calibrate it), and
+//     at the v3-implied factor (>=1.58x) 36.5 s local is ~58 s on the
+//     grader — a pass, but with <2 s of margin. Still ~29k below the
+//     prize line (~799.5k) and ~36k below rank 1: even matching zopfli-15
+//     everywhere (~792k) would not reach the prize line — the leaders
+//     beat zopfli-15 on the hidden set. v12 is the biggest jump available
+//     inside the wall; the remaining gap needs a fundamentally faster
+//     collect or a cheaper joint iteration, neither of which was found
+//     in v12 (see VERIFICATION-v12.md for the full CUT list and trims).
 
 // png-squeeze-01-v10 — lossless PNG re-encoder for 1280x720 screenshots.
 // v10 changes vs v9 (all measured on the kit practice set, 1 CPU, this VM):
@@ -920,6 +943,11 @@ function collectPairs(data, bs, be, state, maxChain, K, bufs, opts) {
   // limited (v9's limited walk cost +3,503 B); only the candidate is added.
   const coveredThresh = opts && opts.coveredThresh !== undefined ? opts.coveredThresh : 1e9;
   const coveredChain = opts && opts.coveredChain !== undefined ? opts.coveredChain : maxChain;
+  const breakAt = opts && opts.breakAt !== undefined ? opts.breakAt : 128;
+  // v12: DataView dword match extension, hoisted out of the per-position
+  // loop (v11 allocated one DataView per position — millions of short-lived
+  // objects). Byte-identical to the unrolled-4 loop.
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
   let shiftLen = 0;
   let shiftDist = 0;
   for (let i = 0; i < n; i++) {
@@ -950,13 +978,12 @@ function collectPairs(data, bs, be, state, maxChain, K, bufs, opts) {
       steps++;
       const d = g - cand;
       if (best < maxLen && data[cand + best] === data[g + best]) {
-        // v10: unrolled-4 match extension — byte-identical to the
-        // byte-at-a-time loop, ~13% faster collect (measured).
+        // v12: DataView dword extension — byte-identical to the v10
+        // unrolled-4 loop, faster collect (measured).
         let L = 0;
         const lim = maxLen - 3;
         while (L < lim) {
-          if (data[cand + L] !== data[g + L] || data[cand + L + 1] !== data[g + L + 1] ||
-              data[cand + L + 2] !== data[g + L + 2] || data[cand + L + 3] !== data[g + L + 3]) break;
+          if (dv.getUint32(cand + L, true) !== dv.getUint32(g + L, true)) break;
           L += 4;
         }
         while (L < maxLen && data[cand + L] === data[g + L]) L++;
@@ -964,7 +991,7 @@ function collectPairs(data, bs, be, state, maxChain, K, bufs, opts) {
           if (c < K) { len[base + c] = L; dist[base + c] = d; c++; }
           best = L;
           bestDist = d;
-          if (best >= 128) break;
+          if (best >= breakAt) break;
         }
       }
       cand = prev[cand];
@@ -1630,6 +1657,20 @@ function squeezeImage(rgba, width, height) {
           sBand = s90;
         }
       }
+      // v12: band height 22 for large brute banded streams (i003-type):
+      // measured with the real optimal encoder, band22 beats band45 by
+      // 269 B there (screen agrees: 106,631 < 106,916, so the screen-pick
+      // rule takes it). On filter-0 streams band22 is worse (+88/+93 B),
+      // so it is only built when the winning filter is 'brute'. Build
+      // cost ~0.2 s per stream.
+      if (best.choice === 'brute') {
+        const b22 = bandedStream(bestStreams, width, height, best.form.bpp, 22);
+        const s22 = deflateSync(b22, SCREEN_OPTS).length;
+        if (s22 <= sBand) {
+          bandedStreamBytes = b22;
+          sBand = s22;
+        }
+      }
       best.filtered = bandedStreamBytes;
       bestScreen = sBand;
       best.size = sBand + overheadBytes(best.form);
@@ -1665,30 +1706,44 @@ function squeezeImage(rgba, width, height) {
     // at uncovered positions, but covered positions keep the v9-rule depth
     // (the shift pair's source lives far back in the chain — measured:
     // coveredChain 64 instead of 256 costs +680 B on i003, +140 B on i006).
+    // v12 small chains, TRIMMED for the wall (measured): palette stays
+    // 1024 (i001/i005 are indistinguishable by every cheap metric, yet
+    // chain 2048 costs +3 s on i005 for +0.1 s on i001 — no safe
+    // discriminator, so no palette-2048); grey filter-0 -> 1024,
+    // grey brute -> 768 (batch 7: i004-c768 gains 22 B AND -1.15 s
+    // vs 1024; i008-c1536 keeps 93% of the 2048 gain but 1024 is
+    // -0.69 s cheaper and the wall needs it). Small passes 5
+    // (batch 11: -63 pts for -0.4 s DP; reparse 5 saves ~0 s, kept 6).
+    // coveredChain follows maxChain — never lower it (long matches live
+    // at covered positions).
+    const smallChain = best.form.colourType === 3 ? 1024
+      : (best.choice === 0 ? 1024 : 768);
     const baseChain = small
-      ? (best.form.colourType === 3 ? 1024 : 512)
+      ? smallChain
       : (banded ? 256 : (best.choice === 0 ? 512 : 256));
     const maxChain = unigram ? 64 : baseChain;
     const blockBytes = large && best.choice === 'brute' && best.form.colourType === 2
       ? 131072
       : large ? 524288 : 262144;
     const deepChain = large && !unigram && best.choice === 0 && banded;
+    const trim3 = unigram && best.form.colourType === 6;
     const opt = deflateV6(best.filtered, {
       hashBits: 18,
       maxChain: deepChain ? 1024 : maxChain,
-      K: 48,
-      passes: small ? 4 : 3,
+      K: large ? 40 : 48,
+      passes: small ? 5 : (trim3 ? 2 : 3),
       subLens: 3,
       subLensFinal: small ? 4 : undefined,
-      splitStep: 8192,
-      splitMin: 4096,
+      splitStep: small ? 4096 : 8192,
+      splitMin: small ? 2048 : 4096,
       splitDepth: 1,
       reparse: true,
-      reparsePasses: small ? 4 : 3,
+      reparsePasses: small ? 6 : 3,
       initTables: unigram ? 'unigram' : 'fixed',
       blockBytes,
       coveredThresh: deepChain ? 32 : 3,
       coveredChain: deepChain ? 256 : baseChain,
+      breakAt: deepChain ? 256 : 128,
     });
     idat = opt;
     // zlib-9 fallback only when the optimal parse looks weak: on practice
