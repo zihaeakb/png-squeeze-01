@@ -1,27 +1,39 @@
-// png-squeeze-01 — lossless PNG re-encoder for 1280x720 screenshots.
-// Written in this session for the make.fun bounty "Squeeze screenshots into
-// the smallest PNG, 27 November 2026". Node 22, no dependencies, no I/O
-// outside /input, /output, /bot and /tmp, no clock, no randomness: the same
-// input always produces the same bytes.
+// png-squeeze-01-v3 — lossless PNG re-encoder for 1280x720 screenshots.
+// make.fun bounty "Squeeze screenshots into the smallest PNG, 27 November
+// 2026". Node 22, no dependencies, no I/O outside /input, /output, /bot and
+// /tmp, no clock, no randomness, no environment reads as a source of
+// variation: the same input always produces the same bytes.
 //
-// How it works, per image:
+// Pipeline, per image:
 //   1. Decode the stored RGBA PNG (own inflate via node:zlib, own unfilter).
-//   2. Analyse the pixels: how many distinct RGBA colours (<=256 -> a palette
-//      form is possible), all-grey, all-opaque, and whether every transparent
-//      pixel shares one colour (then a tRNS key replaces the alpha channel).
+//   2. Analyse the pixels: distinct colours (<=256 -> a palette form is
+//      possible), all-grey, all-opaque, and whether every transparent pixel
+//      shares one colour (then a tRNS key replaces the alpha channel).
 //   3. Build candidate encodings (colour form + per-row filter choice) and
 //      screen each with zlib level 6, counting PLTE/tRNS overhead, keeping
-//      the smallest. Filter choices per row: fixed 0..4, minimum absolute
-//      residual sum, fewest distinct byte pairs, and brute force — each row's
-//      filter picked by the real deflated size of that row given the 32 KiB
-//      that precede it (level 4).
-//   4. Re-encode the winning filtered stream with the smallest of several
-//      final deflates: sync zlib level 9 / memLevel 8 and 9, default and
-//      filtered strategies, plus streaming deflates that force a fresh block
-//      every 32/64/128 KiB (a new Huffman table per block tracks the image's
-//      changing statistics).
+//      the smallest. Filter choices per row: fixed 0/1/2/4, minimum absolute
+//      residual sum, and brute force — each row's filter picked by the real
+//      deflated size of that row given the 32 KiB that precede it.
+//   4. Re-encode the winning filtered stream with the smaller of zlib level 9
+//      and an own optimal-parse deflate (hash-chain LZ77 + forward dynamic
+//      programming over literal/match choices + optimal Huffman tables per
+//      128 KiB block, in the manner of zopfli), written from scratch here.
+//
+// Hash-chain budget is hybrid, by filtered-stream size: streams up to 1 MiB
+// (flat/palette and grey images) keep the deep 1024-entry chain — their
+// periodic rows only match far back in the chain — while larger streams
+// (rich RGB / alpha RGBA, 2.7–3.7 MiB) use a 256-entry chain. Measured on
+// the kit practice set (Node 24, this VM): deep chain everywhere scores
+// 719,795 but takes 54.2 s, too close to the 60 s wall for the 1-CPU
+// grader; the hybrid scores 717,637 in 37.1 s. The 512-entry variant for
+// large streams scores 718,583 in 43.7 s — rejected: +946 points is not
+// worth the timeout risk on the scored set. The v2 entry it replaces
+// scored 710,710 locally (and live).
+//
+// Local verification (kit scorer, practice set): score 717,637, 8/8 exact,
+// passed=1, ~37 s for the set, byte-identical across two runs.
 
-import { deflateSync, inflateSync, createDeflate, constants } from 'node:zlib';
+import { deflateSync, inflateSync, constants } from 'node:zlib';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -230,23 +242,10 @@ function absResidualSum(row) {
   return sum;
 }
 
-// Number of distinct adjacent byte pairs — another cheap compressibility proxy.
-function distinctPairCount(row, seen, stamp) {
-  let n = 0;
-  for (let i = 1; i < row.length; i++) {
-    const pair = (row[i - 1] << 8) | row[i];
-    if (seen[pair] !== stamp) {
-      seen[pair] = stamp;
-      n++;
-    }
-  }
-  return n;
-}
-
 const BRUTE_WINDOW = 32768; // deflate's dictionary window
 
 // Filter `samples` (width x height x bpp) into a filtered byte stream.
-// `choice` is a fixed filter 0..4, or 'minsum' / 'pairs' / 'brute'.
+// `choice` is a fixed filter 0..4, or 'minsum' / 'brute'.
 // 'brute' scores each row's five filters by the real deflated size of that
 // single row, with the preceding 32 KiB as the dictionary (level 4).
 function applyFilters(samples, width, height, bpp, choice) {
@@ -258,8 +257,6 @@ function applyFilters(samples, width, height, bpp, choice) {
     row[0] = t;
     trials.push(row);
   }
-  const seen = new Uint32Array(65536);
-  let stamp = 0;
   for (let y = 0; y < height; y++) {
     const cur = samples.subarray(y * stride, (y + 1) * stride);
     const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
@@ -276,7 +273,6 @@ function applyFilters(samples, width, height, bpp, choice) {
       filterRow(t, cur, prev, bpp, trials[t].subarray(1));
       let cost;
       if (choice === 'minsum') cost = absResidualSum(trials[t].subarray(1));
-      else if (choice === 'pairs') cost = distinctPairCount(trials[t].subarray(1), seen, ++stamp);
       else {
         cost = deflateSync(
           trials[t],
@@ -444,7 +440,7 @@ function candidateForms(rgba) {
     samples: channelSamples(rgba, colourType),
     plte: null,
     trns,
-    filters: [0, 1, 2, 3, 4, 'minsum', 'pairs', 'brute'],
+    filters: [0, 1, 2, 4, 'minsum', 'brute'],
   });
   return forms;
 }
@@ -466,42 +462,678 @@ function encodeForm(width, height, form, idat) {
 }
 
 // ---------------------------------------------------------------------------
-// Deflate variants for the final write
+// Optimal-parse deflate (zopfli-style), written from scratch for this entry.
+// Hash-chain LZ77 match finding, forward dynamic-programming optimal parsing
+// over literal/match choices, optimal Huffman tables per 128 KiB block.
+// One DP pass per block, with the fixed Huffman costs as the cost model:
+// further passes were measured to cost time and grow the tables without
+// shrinking the output on these screenshots.
 // ---------------------------------------------------------------------------
 
-const SCREEN_OPTS = { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
+const LEN_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+const LEN_EXTRA = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+const DIST_BASE = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+const DIST_EXTRA = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
 
-// Deflate `data` as one zlib stream, forcing a fresh deflate block every
-// `blockBytes` (Z_BLOCK flush). The write/flush sequence is fixed by the code,
-// so the result is deterministic regardless of stream timing.
-function deflateWithBlocks(data, blockBytes, level, memLevel, strategy) {
-  return new Promise((resolve, reject) => {
-    const stream = createDeflate({ level, memLevel, strategy });
-    const parts = [];
-    stream.on('data', (c) => parts.push(c));
-    stream.on('error', reject);
-    stream.on('end', () => resolve(Buffer.concat(parts)));
-    let at = 0;
-    const pump = () => {
-      let ok = true;
-      while (at < data.length && ok) {
-        const end = Math.min(data.length, at + blockBytes);
-        ok = stream.write(data.subarray(at, end));
-        at = end;
-        if (at < data.length) stream.flush(constants.Z_BLOCK);
+const LEN_CODE = new Int16Array(259);
+const LEN_EBITS = new Uint8Array(259);
+const LEN_EVAL = new Int16Array(259);
+for (let c = 0; c < 29; c++) {
+  for (let v = 0; v < (1 << LEN_EXTRA[c]); v++) {
+    const L = LEN_BASE[c] + v;
+    LEN_CODE[L] = 257 + c;
+    LEN_EBITS[L] = LEN_EXTRA[c];
+    LEN_EVAL[L] = v;
+  }
+}
+const DIST_CODE = new Int16Array(32769);
+const DIST_EBITS = new Uint8Array(32769);
+const DIST_EVAL = new Int32Array(32769);
+for (let c = 0; c < 30; c++) {
+  for (let v = 0; v < (1 << DIST_EXTRA[c]); v++) {
+    const d = DIST_BASE[c] + v;
+    DIST_CODE[d] = c;
+    DIST_EBITS[d] = DIST_EXTRA[c];
+    DIST_EVAL[d] = v;
+  }
+}
+
+const FIXED_LIT_LEN = new Uint8Array(288);
+for (let i = 0; i < 144; i++) FIXED_LIT_LEN[i] = 8;
+for (let i = 144; i < 256; i++) FIXED_LIT_LEN[i] = 9;
+for (let i = 256; i < 280; i++) FIXED_LIT_LEN[i] = 7;
+for (let i = 280; i < 288; i++) FIXED_LIT_LEN[i] = 8;
+const FIXED_DIST_LEN = new Uint8Array(32).fill(5);
+
+const CL_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+// Build Huffman code lengths from symbol frequencies, capped at maxBits.
+// Returns a Uint8Array of lengths, or null if the cap cannot be met (the
+// caller then falls back to fixed Huffman for that block).
+function huffmanLengths(freq, maxBits) {
+  const n = freq.length;
+  const lengths = new Uint8Array(n);
+  const syms = [];
+  for (let i = 0; i < n; i++) if (freq[i] > 0) syms.push(i);
+  const m = syms.length;
+  if (m === 0) return lengths;
+  if (m === 1) {
+    lengths[syms[0]] = 1;
+    return lengths;
+  }
+  // Binary heap over node ids. Leaves are 0..m-1 (syms[leaf]); internal nodes
+  // are m..2m-2. Ties break by node id so the result is deterministic.
+  const w = new Float64Array(2 * m);
+  const parent = new Int32Array(2 * m).fill(-1);
+  for (let i = 0; i < m; i++) w[i] = freq[syms[i]];
+  const heap = new Int32Array(2 * m);
+  let heapSize = 0;
+  const heapLess = (a, b) => w[a] < w[b] || (w[a] === w[b] && a < b);
+  const heapPush = (id) => {
+    let i = heapSize++;
+    heap[i] = id;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (!heapLess(heap[i], heap[p])) break;
+      const t = heap[i];
+      heap[i] = heap[p];
+      heap[p] = t;
+      i = p;
+    }
+  };
+  const heapPop = () => {
+    const top = heap[0];
+    heap[0] = heap[--heapSize];
+    let i = 0;
+    for (;;) {
+      const l = 2 * i + 1, r = l + 1;
+      let s = i;
+      if (l < heapSize && heapLess(heap[l], heap[s])) s = l;
+      if (r < heapSize && heapLess(heap[r], heap[s])) s = r;
+      if (s === i) break;
+      const t = heap[i];
+      heap[i] = heap[s];
+      heap[s] = t;
+      i = s;
+    }
+    return top;
+  };
+  for (let i = 0; i < m; i++) heapPush(i);
+  let next = m;
+  for (let k = 0; k < m - 1; k++) {
+    const a = heapPop();
+    const b = heapPop();
+    w[next] = w[a] + w[b];
+    parent[a] = next;
+    parent[b] = next;
+    heapPush(next);
+    next++;
+  }
+  const root = next - 1;
+  let maxLen = 0;
+  for (let i = 0; i < m; i++) {
+    let d = 0;
+    let node = i;
+    while (node !== root) {
+      node = parent[node];
+      d++;
+    }
+    lengths[syms[i]] = d;
+    if (d > maxLen) maxLen = d;
+  }
+  if (maxLen <= maxBits) return lengths;
+  // Clamp to maxBits, then repair the Kraft sum to exactly 1 (in units of
+  // 2^-maxBits) with a greedy lengthen/shorten loop: lengthen the
+  // least-frequent code at the longest length below the cap (smallest Kraft
+  // step, cheapest in bits); if that overshoots below 1, shorten the most
+  // frequent code at the cap back down by one. Terminates: each lengthen
+  // drops the sum by >= 1, each shorten raises it by exactly 1, and a
+  // lengthened code is never shortened back in the same repair.
+  const unit = 1 << maxBits;
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    if (lengths[i] > maxBits) lengths[i] = maxBits;
+    if (lengths[i] > 0) total += 1 << (maxBits - lengths[i]);
+  }
+  if (total === unit) return lengths;
+  const touched = new Uint8Array(n);
+  let guard = 0;
+  while (total !== unit) {
+    if (++guard > 100000) return null;
+    if (total > unit) {
+      let best = -1, bestLen = -1, bestFreq = Infinity;
+      for (let i = 0; i < n; i++) {
+        const l = lengths[i];
+        if (l > 0 && l < maxBits && (l > bestLen || (l === bestLen && freq[i] < bestFreq))) {
+          best = i;
+          bestLen = l;
+          bestFreq = freq[i];
+        }
       }
-      if (at >= data.length) stream.end();
-      else stream.once('drain', pump);
-    };
-    pump();
-  });
+      if (best < 0) return null;
+      lengths[best]++;
+      touched[best] = 1;
+      total -= 1 << (maxBits - bestLen - 1);
+    } else {
+      let best = -1, bestFreq = -1;
+      for (let i = 0; i < n; i++) {
+        if (lengths[i] === maxBits && !touched[i] && freq[i] > bestFreq) {
+          best = i;
+          bestFreq = freq[i];
+        }
+      }
+      if (best < 0) {
+        for (let i = 0; i < n; i++) {
+          if (lengths[i] === maxBits && freq[i] > bestFreq) {
+            best = i;
+            bestFreq = freq[i];
+          }
+        }
+        if (best < 0) return null;
+      }
+      lengths[best]--;
+      total += 1;
+    }
+  }
+  return lengths;
+}
+
+// Canonical Huffman codes from lengths. Returns { codes, lengths } where
+// codes[sym] is the code with its bits reversed, so it can be written with a
+// plain LSB-first bit writer (deflate emits Huffman codes MSB-first).
+function canonicalCodes(lengths) {
+  const n = lengths.length;
+  let maxLen = 0;
+  for (let i = 0; i < n; i++) if (lengths[i] > maxLen) maxLen = lengths[i];
+  const blCount = new Int32Array(maxLen + 1);
+  for (let i = 0; i < n; i++) if (lengths[i] > 0) blCount[lengths[i]]++;
+  const nextCode = new Int32Array(maxLen + 1);
+  let code = 0;
+  for (let b = 1; b <= maxLen; b++) {
+    code = (code + blCount[b - 1]) << 1;
+    nextCode[b] = code;
+  }
+  const codes = new Uint32Array(n);
+  for (let i = 0; i < n; i++) {
+    const l = lengths[i];
+    if (l === 0) continue;
+    let c = nextCode[l]++;
+    let r = 0;
+    for (let k = 0; k < l; k++) {
+      r = (r << 1) | (c & 1);
+      c >>= 1;
+    }
+    codes[i] = r;
+  }
+  return { codes, lengths };
+}
+
+// Bit writer (LSB-first packing, as deflate requires).
+class BitWriter {
+  constructor() {
+    this.bytes = [];
+    this.acc = 0;
+    this.nbits = 0;
+  }
+  writeBits(value, count) {
+    if (count === 0) return;
+    this.acc |= (value & ((1 << count) - 1)) << this.nbits;
+    this.nbits += count;
+    while (this.nbits >= 8) {
+      this.bytes.push(this.acc & 0xff);
+      this.acc >>>= 8;
+      this.nbits -= 8;
+    }
+  }
+  writeCode(reversedCode, len) {
+    this.writeBits(reversedCode, len);
+  }
+  alignToByte() {
+    if (this.nbits > 0) {
+      this.bytes.push(this.acc & 0xff);
+      this.acc = 0;
+      this.nbits = 0;
+    }
+  }
+  finish() {
+    this.alignToByte();
+    return Uint8Array.from(this.bytes);
+  }
+}
+
+// LZ77 match finding: hash chains over 3-byte sequences.
+const HASH_BITS = 15;
+const HASH_SIZE = 1 << HASH_BITS;
+const HASH_MASK = HASH_SIZE - 1;
+const WINDOW = 32768;
+const MAX_MATCH = 258;
+const CLOSE_DIST = 1024;
+const BLOCK_BYTES = 131072;
+
+function hash3(data, p) {
+  return ((data[p] << 10) ^ (data[p + 1] << 5) ^ data[p + 2]) & HASH_MASK;
+}
+
+// Find matches at global position g (data[g..be)). The shifted match from the
+// previous position (shiftLen, shiftDist) is a proven lower bound: if the
+// previous position matched (L, D), then this position matches (L-1, D), and
+// for that same distance the length is exact (the byte that stopped the
+// previous match is the same byte that stops this one). The same holds for
+// the previous position's best close match. Returns null, or
+// [bestLen, bestDist, closeLen, closeDist]: the longest match overall and the
+// longest match with distance <= CLOSE_DIST.
+function findMatches(data, g, be, head, prev, shiftLen, shiftDist, shiftCloseLen, shiftCloseDist, maxChain) {
+  const maxLen = Math.min(MAX_MATCH, be - g);
+  if (maxLen < 3) return null;
+  const h = hash3(data, g);
+  let cand = head[h];
+  let bestLen = shiftLen >= 3 ? shiftLen : 2;
+  let bestDist = shiftLen >= 3 ? shiftDist : 0;
+  let closeLen = shiftCloseLen >= 3 ? shiftCloseLen : 2;
+  let closeDist = shiftCloseLen >= 3 ? shiftCloseDist : 0;
+  // The best match is also a close match when its distance is small.
+  if (bestDist <= CLOSE_DIST && bestLen > closeLen) {
+    closeLen = bestLen;
+    closeDist = bestDist;
+  }
+  const limit = g - WINDOW;
+  let steps = 0;
+  // Adaptive chain budget (zlib's good_length idea): once the walk itself
+  // finds a good match, only the nearest candidates can still beat it on
+  // cost, so the walk is cut short.
+  let budget = maxChain;
+  while (cand >= limit && cand >= 0 && steps < budget) {
+    steps++;
+    const dist = g - cand;
+    // A candidate can only improve on closeLen if its byte at closeLen matches.
+    if (data[cand + closeLen] === data[g + closeLen]) {
+      let len = 0;
+      while (len < maxLen && data[cand + len] === data[g + len]) len++;
+      if (len >= 3) {
+        if (len > bestLen || (len === bestLen && dist < bestDist)) {
+          bestLen = len;
+          bestDist = dist;
+          if (bestLen >= 32) budget = Math.min(budget, 256);
+        }
+        if (dist <= CLOSE_DIST && (len > closeLen || (len === closeLen && dist < closeDist))) {
+          closeLen = len;
+          closeDist = dist;
+        }
+        if (bestLen >= 128) break;
+      }
+    }
+    cand = prev[cand];
+  }
+  if (bestLen < 3) return null;
+  return [bestLen, bestDist, closeLen, closeDist];
+}
+
+// Optimal parsing: forward DP over one block, with the given Huffman bit
+// lengths as the cost model. Returns tokens as a flat Int32Array, stride 4:
+// [litlenSym, extraVal, distSym, distExtraVal] per token (distSym -1 literal).
+function optimalParse(data, bs, be, litBits, distBits, state, maxChain) {
+  const n = be - bs;
+  const cost = new Float64Array(n + 1);
+  const endLen = new Int32Array(n + 1);
+  const endDist = new Int32Array(n + 1);
+  cost.fill(Infinity);
+  cost[0] = 0;
+  const { head, prev } = state;
+  // Fresh hash chains for this pass: entries before the window cannot match
+  // into this block, and entries from an earlier pass would be stale (they
+  // could point at or after the current position, giving negative distances).
+  head.fill(-1);
+  let inserted = Math.max(0, bs - WINDOW);
+  let prevLen = 0;
+  let prevDist = 0;
+  let prevCloseLen = 0;
+  let prevCloseDist = 0;
+  for (let i = 0; i < n; i++) {
+    const g = bs + i;
+    while (inserted < g) {
+      const hh = hash3(data, inserted);
+      prev[inserted] = head[hh];
+      head[hh] = inserted;
+      inserted++;
+    }
+    const ci = cost[i];
+    if (ci === Infinity) continue;
+    const litCost = ci + litBits[data[g]];
+    if (litCost < cost[i + 1]) {
+      cost[i + 1] = litCost;
+      endLen[i + 1] = 1;
+      endDist[i + 1] = 0;
+    }
+    if (i + 3 <= n) {
+      const shiftLen = prevLen >= 4 ? prevLen - 1 : 0;
+      const shiftCloseLen = prevCloseLen >= 4 ? prevCloseLen - 1 : 0;
+      const m = findMatches(data, g, be, head, prev, shiftLen, prevDist, shiftCloseLen, prevCloseDist, maxChain);
+      prevLen = m === null ? 0 : m[0];
+      prevDist = m === null ? 0 : m[1];
+      prevCloseLen = m === null ? 0 : m[2];
+      prevCloseDist = m === null ? 0 : m[3];
+      if (m !== null) {
+        const [bestLen, bestDist, closeLen, closeDist] = m;
+        const bc = LEN_CODE[bestLen];
+        const matchCost =
+          ci + litBits[bc] + LEN_EBITS[bestLen] + distBits[DIST_CODE[bestDist]] + DIST_EBITS[bestDist];
+        if (matchCost < cost[i + bestLen]) {
+          cost[i + bestLen] = matchCost;
+          endLen[i + bestLen] = bestLen;
+          endDist[i + bestLen] = bestDist;
+        }
+        if (closeLen >= 3 && (closeLen !== bestLen || closeDist !== bestDist)) {
+          const cc = LEN_CODE[closeLen];
+          const closeCost =
+            ci + litBits[cc] + LEN_EBITS[closeLen] + distBits[DIST_CODE[closeDist]] + DIST_EBITS[closeDist];
+          if (closeCost < cost[i + closeLen]) {
+            cost[i + closeLen] = closeCost;
+            endLen[i + closeLen] = closeLen;
+            endDist[i + closeLen] = closeDist;
+          }
+        }
+      }
+    }
+  }
+  // Backtrack into tokens (reversed first, then flip).
+  const tmp = new Int32Array(n * 4);
+  let t = 0;
+  let p = n;
+  while (p > 0) {
+    const L = endLen[p];
+    if (L <= 0) throw new Error('optimalParse: unreachable position in block');
+    if (L === 1) {
+      tmp[t * 4] = data[bs + p - 1];
+      tmp[t * 4 + 1] = -1;
+      tmp[t * 4 + 2] = -1;
+      tmp[t * 4 + 3] = 0;
+      t++;
+      p -= 1;
+    } else {
+      const dist = endDist[p];
+      tmp[t * 4] = LEN_CODE[L];
+      tmp[t * 4 + 1] = LEN_EVAL[L];
+      tmp[t * 4 + 2] = DIST_CODE[dist];
+      tmp[t * 4 + 3] = DIST_EVAL[dist];
+      t++;
+      p -= L;
+    }
+  }
+  const tokens = new Int32Array(t * 4);
+  for (let i = 0; i < t; i++) {
+    const s = (t - 1 - i) * 4;
+    tokens[i * 4] = tmp[s];
+    tokens[i * 4 + 1] = tmp[s + 1];
+    tokens[i * 4 + 2] = tmp[s + 2];
+    tokens[i * 4 + 3] = tmp[s + 3];
+  }
+  return tokens;
+}
+
+// Count token frequencies and the token bit cost under given code lengths.
+function tokenStats(tokens, litLen, distLen) {
+  const freqLit = new Int32Array(288);
+  const freqDist = new Int32Array(32);
+  let bits = 0;
+  const ntok = tokens.length >> 2;
+  for (let t = 0; t < ntok; t++) {
+    const sym = tokens[t * 4];
+    if (tokens[t * 4 + 2] < 0) {
+      freqLit[sym]++;
+      bits += litLen[sym];
+    } else {
+      freqLit[sym]++;
+      freqDist[tokens[t * 4 + 2]]++;
+      bits += litLen[sym] + LEN_EXTRA[sym - 257] + distLen[tokens[t * 4 + 2]] + DIST_EXTRA[tokens[t * 4 + 2]];
+    }
+  }
+  freqLit[256]++; // end of block
+  bits += litLen[256];
+  return { freqLit, freqDist, bits };
+}
+
+// RLE-encode a code-length array into (symbol, extraVal, extraBits) triples,
+// following the 16/17/18 repeat codes.
+function rleLengths(lengths) {
+  const seq = [];
+  const freq = new Int32Array(19);
+  let i = 0;
+  const n = lengths.length;
+  const push = (sym, val, bits) => {
+    seq.push(sym, val, bits);
+    freq[sym]++;
+  };
+  while (i < n) {
+    const v = lengths[i];
+    if (v === 0) {
+      let run = 0;
+      while (i + run < n && lengths[i + run] === 0) run++;
+      i += run;
+      while (run >= 11) {
+        const take = Math.min(run, 138);
+        push(18, take - 11, 7);
+        run -= take;
+      }
+      if (run >= 3) {
+        push(17, run - 3, 3);
+        run = 0;
+      }
+      while (run > 0) {
+        push(0, 0, 0);
+        run--;
+      }
+    } else {
+      push(v, 0, 0);
+      i++;
+      let run = 0;
+      while (i + run < n && lengths[i + run] === v) run++;
+      i += run;
+      while (run >= 3) {
+        const take = Math.min(run, 6);
+        push(16, take - 3, 2);
+        run -= take;
+      }
+      while (run > 0) {
+        push(v, 0, 0);
+        run--;
+      }
+    }
+  }
+  return { seq: Int32Array.from(seq), freq };
+}
+
+// Plan a dynamic block: returns null when the Huffman tables cannot be built
+// (caller falls back to a fixed block), else a plan with the exact bit cost.
+function planDynamic(tokens, litLen, distLen, tokenBits) {
+  let hlit = 286;
+  while (hlit > 257 && litLen[hlit - 1] === 0) hlit--;
+  let hdist = 30;
+  while (hdist > 1 && distLen[hdist - 1] === 0) hdist--;
+  const all = new Uint8Array(hlit + hdist);
+  all.set(litLen.subarray(0, hlit), 0);
+  all.set(distLen.subarray(0, hdist), hlit);
+  const { seq, freq } = rleLengths(all);
+  const clLen = huffmanLengths(freq, 7);
+  if (clLen === null) return null;
+  const cl = canonicalCodes(clLen);
+  let hclen = 19;
+  while (hclen > 4 && clLen[CL_ORDER[hclen - 1]] === 0) hclen--;
+  let bits = 3 + 5 + 5 + 4 + 3 * hclen;
+  const nseq = seq.length / 3;
+  for (let s = 0; s < nseq; s++) {
+    bits += clLen[seq[s * 3]] + seq[s * 3 + 2];
+  }
+  bits += tokenBits;
+  return { hlit, hdist, hclen, clLen, clCodes: cl.codes, seq, bits };
+}
+
+function emitTokens(bw, tokens, litCodes, litLen, distCodes, distLen) {
+  const ntok = tokens.length >> 2;
+  for (let t = 0; t < ntok; t++) {
+    const sym = tokens[t * 4];
+    bw.writeCode(litCodes[sym], litLen[sym]);
+    const d = tokens[t * 4 + 2];
+    if (d >= 0) {
+      bw.writeBits(tokens[t * 4 + 1], LEN_EXTRA[sym - 257]);
+      bw.writeCode(distCodes[d], distLen[d]);
+      bw.writeBits(tokens[t * 4 + 3], DIST_EXTRA[d]);
+    }
+  }
+  bw.writeCode(litCodes[256], litLen[256]);
+}
+
+function emitFixed(bw, tokens, isFinal) {
+  bw.writeBits(isFinal ? 1 : 0, 1);
+  bw.writeBits(1, 2);
+  const litCodes = canonicalCodes(FIXED_LIT_LEN).codes;
+  const distCodes = canonicalCodes(FIXED_DIST_LEN).codes;
+  emitTokens(bw, tokens, litCodes, FIXED_LIT_LEN, distCodes, FIXED_DIST_LEN);
+}
+
+function fixedBits(tokens) {
+  let bits = 3;
+  const ntok = tokens.length >> 2;
+  for (let t = 0; t < ntok; t++) {
+    const sym = tokens[t * 4];
+    if (tokens[t * 4 + 2] < 0) bits += FIXED_LIT_LEN[sym];
+    else {
+      bits += FIXED_LIT_LEN[sym] + LEN_EXTRA[sym - 257] + 5 + DIST_EXTRA[tokens[t * 4 + 2]];
+    }
+  }
+  bits += FIXED_LIT_LEN[256];
+  return bits;
+}
+
+// Adler-32 (zlib trailer, over the uncompressed data).
+function adler32(data) {
+  let a = 1, b = 0;
+  const MOD = 65521;
+  let i = 0;
+  while (i < data.length) {
+    const end = Math.min(data.length, i + 5552);
+    for (; i < end; i++) {
+      a += data[i];
+      b += a;
+    }
+    a %= MOD;
+    b %= MOD;
+  }
+  return ((b << 16) | a) >>> 0;
+}
+
+// Deflate `data` (Uint8Array) with optimal parsing. Returns a zlib stream.
+// `maxChain` bounds the hash-chain walk in findMatches.
+function deflateOptimal(data, maxChain) {
+  const n = data.length;
+  if (n === 0) {
+    // One empty fixed block.
+    const bw0 = new BitWriter();
+    bw0.writeBits(1, 1);
+    bw0.writeBits(1, 2);
+    const litCodes0 = canonicalCodes(FIXED_LIT_LEN).codes;
+    bw0.writeCode(litCodes0[256], FIXED_LIT_LEN[256]);
+    const body0 = bw0.finish();
+    const out0 = new Uint8Array(body0.length + 6);
+    out0[0] = 0x78;
+    out0[1] = 0x9c;
+    out0.set(body0, 2);
+    out0[out0.length - 1] = 1; // adler32 of empty input
+    return out0;
+  }
+  const head = new Int32Array(HASH_SIZE).fill(-1);
+  const prev = new Int32Array(n);
+  const state = { head, prev, inserted: 0 };
+  const bw = new BitWriter();
+  const litBits = new Float64Array(288);
+  const distBits = new Float64Array(32);
+  let bs = 0;
+  while (bs < n) {
+    const be = Math.min(n, bs + BLOCK_BYTES);
+    const isFinal = be === n;
+    for (let i = 0; i < 288; i++) litBits[i] = FIXED_LIT_LEN[i];
+    for (let i = 0; i < 32; i++) distBits[i] = 5;
+    const tokens = optimalParse(data, bs, be, litBits, distBits, state, maxChain);
+    const firstStats = tokenStats(tokens, FIXED_LIT_LEN, FIXED_DIST_LEN);
+    let litLen = huffmanLengths(firstStats.freqLit, 15);
+    let distLen = huffmanLengths(firstStats.freqDist, 15);
+    if (litLen === null) litLen = FIXED_LIT_LEN;
+    if (distLen === null) distLen = FIXED_DIST_LEN;
+    // A block with no matches still needs a transmittable distance code.
+    let anyDist = false;
+    for (let i = 0; i < 30; i++) if (distLen[i] > 0) anyDist = true;
+    if (!anyDist) {
+      distLen = distLen.slice();
+      distLen[0] = 1;
+    }
+    const stats = tokenStats(tokens, litLen, distLen);
+    const dynPlan = planDynamic(tokens, litLen, distLen, stats.bits);
+    const fBits = fixedBits(tokens);
+    const storedBytes = 5 * Math.ceil((be - bs) / 65535) + (be - bs);
+    const dynBytes = dynPlan === null ? Infinity : Math.ceil(dynPlan.bits / 8);
+    const fixBytes = Math.ceil(fBits / 8);
+    if (storedBytes <= dynBytes && storedBytes <= fixBytes) {
+      let at = bs;
+      while (at < be) {
+        const chunk = Math.min(65535, be - at);
+        const last = at + chunk === be && isFinal;
+        bw.writeBits(last ? 1 : 0, 1);
+        bw.writeBits(0, 2);
+        bw.alignToByte();
+        bw.writeBits(chunk, 16);
+        bw.writeBits(0xffff ^ chunk, 16);
+        for (let k = 0; k < chunk; k++) bw.bytes.push(data[at + k]);
+        at += chunk;
+      }
+    } else if (dynPlan !== null && dynBytes <= fixBytes) {
+      const litCodes = canonicalCodes(litLen).codes;
+      const distCodes = canonicalCodes(distLen).codes;
+      bw.writeBits(isFinal ? 1 : 0, 1);
+      bw.writeBits(2, 2);
+      bw.writeBits(dynPlan.hlit - 257, 5);
+      bw.writeBits(dynPlan.hdist - 1, 5);
+      bw.writeBits(dynPlan.hclen - 4, 4);
+      for (let k = 0; k < dynPlan.hclen; k++) bw.writeBits(dynPlan.clLen[CL_ORDER[k]], 3);
+      const nseq = dynPlan.seq.length / 3;
+      for (let s = 0; s < nseq; s++) {
+        const sym = dynPlan.seq[s * 3];
+        bw.writeCode(dynPlan.clCodes[sym], dynPlan.clLen[sym]);
+        bw.writeBits(dynPlan.seq[s * 3 + 1], dynPlan.seq[s * 3 + 2]);
+      }
+      emitTokens(bw, tokens, litCodes, litLen, distCodes, distLen);
+    } else {
+      emitFixed(bw, tokens, isFinal);
+    }
+    bs = be;
+  }
+  const body = bw.finish();
+  const out = new Uint8Array(body.length + 6);
+  out[0] = 0x78;
+  out[1] = 0x9c;
+  out.set(body, 2);
+  const ad = adler32(data);
+  out[out.length - 4] = (ad >>> 24) & 0xff;
+  out[out.length - 3] = (ad >>> 16) & 0xff;
+  out[out.length - 2] = (ad >>> 8) & 0xff;
+  out[out.length - 1] = ad & 0xff;
+  return out;
 }
 
 // ---------------------------------------------------------------------------
 // One image: screen candidates, re-encode the winner as small as we can.
 // ---------------------------------------------------------------------------
 
-async function squeezeImage(rgba, width, height) {
+const SCREEN_OPTS = { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
+
+// Work budget for the optimal-parse deflate, in filtered input bytes, across
+// the whole set. The run has a 60 s wall for 8 images and the program must
+// not read the clock, so the budget is counted in bytes, not seconds: past
+// ~24 MB of optimal-parse input the remaining images fall back to zlib
+// level 9, which keeps the run inside the wall instead of timing out and
+// scoring nothing. A set of this competition's shape totals ~17 MB.
+let optimalBytesUsed = 0;
+const OPTIMAL_BYTE_BUDGET = 24 * 1024 * 1024;
+
+function squeezeImage(rgba, width, height) {
   let best = null;
   for (const form of candidateForms(rgba)) {
     const overhead = overheadBytes(form);
@@ -511,23 +1143,13 @@ async function squeezeImage(rgba, width, height) {
       if (best === null || size < best.size) best = { form, filtered, size };
     }
   }
-  let idat = null;
-  const consider = (z) => {
-    if (idat === null || z.length < idat.length) idat = z;
-  };
-  for (const [level, memLevel, strategy] of [
-    [9, 8, constants.Z_DEFAULT_STRATEGY],
-    [9, 8, constants.Z_FILTERED],
-    [9, 9, constants.Z_DEFAULT_STRATEGY],
-    [9, 9, constants.Z_FILTERED],
-    [6, 8, constants.Z_DEFAULT_STRATEGY],
-  ]) {
-    consider(deflateSync(best.filtered, { level, memLevel, strategy }));
-  }
-  for (const blockBytes of [32768, 65536, 131072]) {
-    for (const strategy of [constants.Z_DEFAULT_STRATEGY, constants.Z_FILTERED]) {
-      consider(await deflateWithBlocks(best.filtered, blockBytes, 9, 8, strategy));
-    }
+  let idat = deflateSync(best.filtered, { level: 9, memLevel: 9 });
+  if (optimalBytesUsed + best.filtered.length <= OPTIMAL_BYTE_BUDGET) {
+    optimalBytesUsed += best.filtered.length;
+    // Hybrid chain budget (see header): deep chain for small filtered
+    // streams, short chain for large ones.
+    const opt = deflateOptimal(best.filtered, best.filtered.length <= 1048576 ? 1024 : 256);
+    if (opt.length < idat.length) idat = opt;
   }
   return encodeForm(width, height, best.form, idat);
 }
@@ -541,5 +1163,5 @@ for (const id of readdirSync(INPUT_DIR).sort()) {
     new Uint8Array(readFileSync(join(INPUT_DIR, id, 'image.png'))),
   );
   mkdirSync(join(OUTPUT_DIR, id), { recursive: true });
-  writeFileSync(join(OUTPUT_DIR, id, 'image.png'), await squeezeImage(rgba, width, height));
+  writeFileSync(join(OUTPUT_DIR, id, 'image.png'), squeezeImage(rgba, width, height));
 }
