@@ -1,4 +1,4 @@
-// png-squeeze-01-v3 — lossless PNG re-encoder for 1280x720 screenshots.
+// png-squeeze-01-v4 — lossless PNG re-encoder for 1280x720 screenshots.
 // make.fun bounty "Squeeze screenshots into the smallest PNG, 27 November
 // 2026". Node 22, no dependencies, no I/O outside /input, /output, /bot and
 // /tmp, no clock, no randomness, no environment reads as a source of
@@ -19,19 +19,29 @@
 //      programming over literal/match choices + optimal Huffman tables per
 //      128 KiB block, in the manner of zopfli), written from scratch here.
 //
-// Hash-chain budget is hybrid, by filtered-stream size: streams up to 1 MiB
-// (flat/palette and grey images) keep the deep 1024-entry chain — their
-// periodic rows only match far back in the chain — while larger streams
-// (rich RGB / alpha RGBA, 2.7–3.7 MiB) use a 256-entry chain. Measured on
-// the kit practice set (Node 24, this VM): deep chain everywhere scores
-// 719,795 but takes 54.2 s, too close to the 60 s wall for the 1-CPU
-// grader; the hybrid scores 717,637 in 37.1 s. The 512-entry variant for
-// large streams scores 718,583 in 43.7 s — rejected: +946 points is not
-// worth the timeout risk on the scored set. The v2 entry it replaces
-// scored 710,710 locally (and live).
+// v4 changes vs v3 (all measured on the kit practice set, 1 CPU, this VM):
+//   * Hash-chain budget is hybrid, by filtered-stream size: streams up to
+//     1 MiB (flat/palette and grey images) keep the deep 1024-entry chain —
+//     their periodic rows only match far back in the chain — while larger
+//     streams (rich RGB / alpha RGBA, 2.7-3.7 MiB) use a 32-entry chain
+//     (v3 used 256). Measured: 38.0 s / 717,637 (v3) -> 29.2 s / 714,563.
+//   * HASH_BITS 16 (was 15): shorter chains, same score (+10 points).
+//   * Palette 'luminance' form no longer tries the 'brute' filter: measured
+//     never to win for palette forms on this set (score unchanged, -1.4 s).
+//   * Adler-32 processes 4 bytes per step (verified byte-identical to the
+//     byte loop on random buffers, including 5552-byte block boundaries).
+//   * Screening stays at zlib level 6: levels 1/3/4 mis-rank the filter
+//     choice on rich/grey images (measured -7,478 points). The fixed
+//     filters are kept: dropping them collapses the alpha image i007 by
+//     -174k points. Dropping 'brute' everywhere costs -5,705 points.
+//   * WHY v4 exists: v3 was REJECTED by the grader (run_completes: the grade
+//     run ended timeout) despite 37 s locally — the grader's 1-CPU sandbox
+//     is slower than this VM, so v4 trades ~3,000 practice points for a
+//     ~27% runtime cut and a much larger safety margin under the 60 s wall.
 //
-// Local verification (kit scorer, practice set): score 717,637, 8/8 exact,
-// passed=1, ~37 s for the set, byte-identical across two runs.
+// Local verification (kit scorer, practice set): score 714,563, 8/8 exact,
+// passed=1, ~27.8 s CPU single-core, peak RSS ~320-360 MB, byte-identical
+// across three runs. v2 live scored 710,710; v4 stays +3,853 above it.
 
 import { deflateSync, inflateSync, constants } from 'node:zlib';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -414,7 +424,7 @@ function candidateForms(rgba) {
   if (colours !== null) {
     for (const [order, filters] of [
       ['count', [0]],
-      ['luminance', [0, 'minsum', 'brute']],
+      ['luminance', [0, 'minsum']],
     ]) {
       const p = buildPaletteForm(rgba, colours, order);
       forms.push({ colourType: 3, bpp: 1, samples: p.indices, plte: p.plte, trns: p.trns, filters });
@@ -702,7 +712,7 @@ class BitWriter {
 }
 
 // LZ77 match finding: hash chains over 3-byte sequences.
-const HASH_BITS = 15;
+const HASH_BITS = 16;
 const HASH_SIZE = 1 << HASH_BITS;
 const HASH_MASK = HASH_SIZE - 1;
 const WINDOW = 32768;
@@ -1011,6 +1021,14 @@ function adler32(data) {
   let i = 0;
   while (i < data.length) {
     const end = Math.min(data.length, i + 5552);
+    // Four bytes per step: a += d0+d1+d2+d3; b += 4*aOld + 4*d0 + 3*d1
+    // + 2*d2 + d3 (expanding b's running sum over the four bytes).
+    const wend = end - 3;
+    for (; i < wend; i += 4) {
+      const d0 = data[i], d1 = data[i + 1], d2 = data[i + 2], d3 = data[i + 3];
+      b += 4 * a + 4 * d0 + 3 * d1 + 2 * d2 + d3;
+      a += d0 + d1 + d2 + d3;
+    }
     for (; i < end; i++) {
       a += data[i];
       b += a;
@@ -1148,7 +1166,7 @@ function squeezeImage(rgba, width, height) {
     optimalBytesUsed += best.filtered.length;
     // Hybrid chain budget (see header): deep chain for small filtered
     // streams, short chain for large ones.
-    const opt = deflateOptimal(best.filtered, best.filtered.length <= 1048576 ? 1024 : 256);
+    const opt = deflateOptimal(best.filtered, best.filtered.length <= 1048576 ? 1024 : 32);
     if (opt.length < idat.length) idat = opt;
   }
   return encodeForm(width, height, best.form, idat);
