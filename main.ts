@@ -39,10 +39,11 @@
 //     subLens 2 (slower AND worse); chain 512 (only -768 B for +1.4 s);
 //     palette 'brute' filter (worse than filter 0 everywhere); brute level-1
 //     scoring (different streams, no faster); splitDepth 2 (0/-35 B).
-//   * Honest assessment: v11 projects ~768k local (+~3,600 over v10) at a
-//     wall a little above v10's 34.1 s — see VERIFICATION-v11.md for the
-//     measured wall. Still ~27k below the prize line (~795k) and ~38k below
-//     rank 1: the remaining gap is zopfli-grade joint iteration + deep chains
+//   * Honest assessment (measured, kit scorer): v11 scores 768,377 local
+//     (+3,628 over v10) at user CPU 35.0-35.8 s — see VERIFICATION-v11.md
+//     for the measured wall. Still ~27k below the prize line (~795k) and ~38k
+//     below rank 1: the remaining gap is zopfli-grade joint iteration + deep
+//     chains that the wall budget does not fit.
 //     the 60 s wall cannot fund in JS.
 
 // png-squeeze-01-v10 — lossless PNG re-encoder for 1280x720 screenshots.
