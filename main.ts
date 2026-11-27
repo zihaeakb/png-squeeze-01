@@ -1,4 +1,53 @@
-// png-squeeze-01-v9 — lossless PNG re-encoder for 1280x720 screenshots.
+// png-squeeze-01-v10 — lossless PNG re-encoder for 1280x720 screenshots.
+// v10 changes vs v9 (all measured on the kit practice set, 1 CPU, this VM):
+//   * Unigram initial tables (THE v10 lever, +~7,400 score points). Pass 1
+//     with FIXED Huffman costs makes literals look expensive (8-9 bits), so
+//     the DP locks into a match-heavy parse and later passes only refine
+//     inside that basin — v9 diagnosed it but never escaped it. Starting
+//     pass 1 from the raw byte unigram frequencies makes frequent bytes
+//     cheap from the start, so the DP reaches the literal-heavy basin
+//     zopfli-15 lives in (its i006 parse is 88% literals, lit-0 at 1 bit).
+//     Measured: i006 -8,340 B, i003 -4,102 B at the same time. Applied ONLY
+//     when the stream is LARGE (>1 MiB) and the winning filter is 'brute':
+//     on small streams it is noise (+18..+34 B), on grey-brute i004 it
+//     HURTS (+1,243 B — the match-heavy basin is right there), on filter-0
+//     streams it is neutral (+4/-42 B). A unigram stream also needs less
+//     chain (64, same bytes) and fewer passes (3, -57 B): literals dominate,
+//     matches are rare.
+//   * 512 KiB blocks (except one profile): zopfli emits ~12 blocks where
+//     v9 emits ~33 on i007 — fewer, bigger blocks cut table overhead.
+//     Measured: i002 -330 B, i003 -411 B, i007 -477 B (vs 128 KiB), small
+//     streams -86..-129 B at 256 KiB. The exception is a large brute RGB
+//     stream (i006: +525 B at 256 KiB, +1,644 B at 512 KiB — heterogeneous
+//     rich data wants local tables), which keeps 128 KiB blocks. Small
+//     streams use 256 KiB (512 KiB is a wash there, +/-30 B, and slower).
+//   * Shifted-match propagation (free bytes): when position i-1 found a
+//     match of length L at distance D, position i has the same match shifted
+//     by one byte (L-1, same D) — exact, not a heuristic. Added as an extra
+//     DP candidate (the walk itself is NOT limited — v9's limited walk cost
+//     +3,503 B). Measured: i007 -86 B, i002 -118 B, ~free in time.
+//   * Unrolled-4 match extension: byte-identical output, ~13% faster
+//     collect (the chain walk is 60-70% of deflate time).
+//   * K 64 -> 48: same bytes (+25 B over the set, noise) for less DP work.
+//   * CUT (measured, not taken): subLens=ALL (-105..-286 B for +2-3 s per
+//     instance — 0.03-0.09 B/ms); chain 1024 on large filter-0 (-1,865 B on
+//     i007 at 128 KiB blocks but ~0 at 256/512 KiB blocks, +8 s — the gain
+//     lives only at 128 KiB, and the time is not there); chain 2048
+//     (0.07-0.15 B/ms); breakAt 32/64, stale 16/32, adaptive chain (all lose
+//     +700..+3,200 B — every shortcut through the chain walk costs bytes);
+//     adaptive+chain1024 (+2,978 B — the chainFn cuts exactly where the far
+//     matches live); finer bands 15/30 rows (+/-100 B, not selectable by the
+//     zlib-6 screen); passes 8/12 without unigram (only -178/-214 B on
+//     i006 — iteration count was never the problem, the START was);
+//     K 96 (0 B); hash4 (cut again).
+//   * Honest assessment: v10 lands ~765k local, still ~30k below the prize
+//     line (rank 50 ~795k) and ~41k below rank 1 — the remaining gap is
+//     zopfli-15-grade joint iteration the 60 s wall cannot fund in JS
+//     (zopfli-15 in C alone takes ~194 s on these streams). v10 is worth
+//     submitting (clear +~10,700 over v9, the biggest single-version jump
+//     in the series, at ~v9's runtime) — expect roughly rank 100-130, no
+//     prize, but the closest yet.
+
 // v9 changes vs v8 (all measured on the kit practice set, 1 CPU, this VM):
 //   * Multi-band filter choice (NEW, the one fundamental v9 lever): the
 //     winning filtered stream is re-built band by band (45 rows, then 90
@@ -808,13 +857,23 @@ function v6hash(data, p, mask) {
 // pair is kept only if its length beats every earlier pair's length, which is
 // exactly the non-dominated set (an earlier pair is both closer and at least
 // as long as any later pair that fails the test).
-function collectPairs(data, bs, be, state, maxChain, K, bufs) {
+function collectPairs(data, bs, be, state, maxChain, K, bufs, opts) {
   const n = be - bs;
   const { count, len, dist } = bufs;
   const { head, prev } = state;
   const mask = HASH_SIZE - 1;
   head.fill(-1);
   let inserted = Math.max(0, bs - WINDOW);
+  // v10: shifted-match propagation. When position i-1 found a match of
+  // length L at distance D, position i has the SAME match shifted by one
+  // byte (length L-1, same distance) — exact, not a heuristic. It is added
+  // as an extra DP candidate, so the DP can use the far long match even
+  // when the capped chain walk never reaches it. The walk itself is NOT
+  // limited (v9's limited walk cost +3,503 B); only the candidate is added.
+  const coveredThresh = opts && opts.coveredThresh !== undefined ? opts.coveredThresh : 1e9;
+  const coveredChain = opts && opts.coveredChain !== undefined ? opts.coveredChain : maxChain;
+  let shiftLen = 0;
+  let shiftDist = 0;
   for (let i = 0; i < n; i++) {
     const g = bs + i;
     while (inserted < g) {
@@ -824,29 +883,52 @@ function collectPairs(data, bs, be, state, maxChain, K, bufs) {
       inserted++;
     }
     const maxLen = Math.min(MAX_MATCH, be - g);
-    if (maxLen < 3) { count[i] = 0; continue; }
+    if (maxLen < 3) { count[i] = 0; shiftLen = 0; continue; }
     const h = v6hash(data, g, mask);
     let cand = head[h];
     let best = 2;
+    let bestDist = 0;
     let c = 0;
     const limit = g - WINDOW;
     let steps = 0;
     const base = i * K;
-    while (cand >= limit && cand >= 0 && steps < maxChain) {
+    // v10: covered positions (a shifted match is available) keep the deep
+    // walk; uncovered positions use maxChain. On unigram streams maxChain
+    // is 64 but coveredChain stays at the v9-rule depth (256) — the shift
+    // pair's source lives far back in the chain.
+    const covered = shiftLen >= coveredThresh && shiftLen <= maxLen;
+    const effChain = covered ? coveredChain : maxChain;
+    while (cand >= limit && cand >= 0 && steps < effChain) {
       steps++;
       const d = g - cand;
       if (best < maxLen && data[cand + best] === data[g + best]) {
+        // v10: unrolled-4 match extension — byte-identical to the
+        // byte-at-a-time loop, ~13% faster collect (measured).
         let L = 0;
+        const lim = maxLen - 3;
+        while (L < lim) {
+          if (data[cand + L] !== data[g + L] || data[cand + L + 1] !== data[g + L + 1] ||
+              data[cand + L + 2] !== data[g + L + 2] || data[cand + L + 3] !== data[g + L + 3]) break;
+          L += 4;
+        }
         while (L < maxLen && data[cand + L] === data[g + L]) L++;
         if (L > best) {
           if (c < K) { len[base + c] = L; dist[base + c] = d; c++; }
           best = L;
+          bestDist = d;
           if (best >= 128) break;
         }
       }
       cand = prev[cand];
     }
+    if (shiftLen >= coveredThresh && shiftLen <= maxLen && best < shiftLen) {
+      if (c < K) { len[base + c] = shiftLen; dist[base + c] = shiftDist; c++; }
+      best = shiftLen;
+      bestDist = shiftDist;
+    }
     count[i] = c;
+    if (best >= 3 && bestDist > 0) { shiftLen = best - 1; shiftDist = bestDist; }
+    else { shiftLen = 0; shiftDist = 0; }
   }
   return bufs;
 }
@@ -981,10 +1063,30 @@ function tablesFromTokens(tokens) {
 
 // One block: collect Pareto pairs once, then DP passes. Pass 1 uses fixed
 // Huffman costs; later passes use the tables built from the previous pass.
+// v10: unigram initial tables (see header). Pass 1 from the raw byte
+// frequencies instead of fixed Huffman costs, so frequent bytes are cheap
+// from the start and the DP can reach the literal-heavy basin. Dist codes
+// stay fixed (no distance distribution is known before parsing). Symbols
+// absent from the block are patched to fixed lengths, never 0.
+function unigramTables(data, bs, be) {
+  const freq = new Int32Array(288);
+  for (let i = bs; i < be; i++) freq[data[i]]++;
+  let ll = huffmanLengths(freq, 15);
+  if (ll === null) ll = FIXED_LIT_LEN;
+  ll = ll.slice();
+  for (let i = 0; i < 288; i++) if (ll[i] === 0) ll[i] = FIXED_LIT_LEN[i];
+  return { litBits: ll, distBits: FIXED_DIST_LEN };
+}
+
 function parseBlock(data, bs, be, state, opts, pairBufs, scratch) {
-  collectPairs(data, bs, be, state, opts.maxChain, opts.K, pairBufs);
+  collectPairs(data, bs, be, state, opts.maxChain, opts.K, pairBufs, opts);
   let litBits = FIXED_LIT_LEN;
   let distBits = FIXED_DIST_LEN;
+  if (opts.initTables === 'unigram') {
+    const u = unigramTables(data, bs, be);
+    litBits = u.litBits;
+    distBits = u.distBits;
+  }
   let tokens = dpParse(data, bs, be, pairBufs, opts.K, litBits, distBits, scratch, opts.subLens || 0);
   for (let pass = 1; pass < opts.passes; pass++) {
     const t = tablesFromTokens(tokens);
@@ -1001,6 +1103,11 @@ function parseBlock(data, bs, be, state, opts, pairBufs, scratch) {
 function parsePart(data, ps, pe, pairBufs, blockBs, opts, scratch, passes) {
   let litBits = FIXED_LIT_LEN;
   let distBits = FIXED_DIST_LEN;
+  if (opts.initTables === 'unigram') {
+    const u = unigramTables(data, ps, pe);
+    litBits = u.litBits;
+    distBits = u.distBits;
+  }
   let tokens = dpParse(data, ps, pe, pairBufs, opts.K, litBits, distBits, scratch, opts.subLens || 0, blockBs);
   for (let pass = 1; pass < passes; pass++) {
     const t = tablesFromTokens(tokens);
@@ -1281,6 +1388,7 @@ function deflateV6(data, opts) {
     return out0;
   }
   setHashBits(opts.hashBits);
+  const BB = opts.blockBytes || BLOCK_BYTES;
   SPLIT_STEP = opts.splitStep || 16384;
   SPLIT_MIN = opts.splitMin || 8192;
   const splitDepth = opts.splitDepth === undefined ? 1 : opts.splitDepth;
@@ -1289,19 +1397,19 @@ function deflateV6(data, opts) {
   const state = { head, prev, inserted: 0 };
   const bw = new BitWriter();
   const pairBufs = {
-    count: new Uint8Array(BLOCK_BYTES),
-    len: new Int16Array(BLOCK_BYTES * opts.K),
-    dist: new Int32Array(BLOCK_BYTES * opts.K),
+    count: new Uint8Array(BB),
+    len: new Int16Array(BB * opts.K),
+    dist: new Int32Array(BB * opts.K),
   };
   const scratch = {
-    cost: new Int32Array(BLOCK_BYTES + 1),
-    endLen: new Int32Array(BLOCK_BYTES + 1),
-    endDist: new Int32Array(BLOCK_BYTES + 1),
-    tmp: new Int32Array(BLOCK_BYTES * 4),
+    cost: new Int32Array(BB + 1),
+    endLen: new Int32Array(BB + 1),
+    endDist: new Int32Array(BB + 1),
+    tmp: new Int32Array(BB * 4),
   };
   let bs = 0;
   while (bs < n) {
-    const be = Math.min(n, bs + BLOCK_BYTES);
+    const be = Math.min(n, bs + BB);
     const isFinal = be === n;
     const tokens = parseBlock(data, bs, be, state, opts, pairBufs, scratch);
     const storedBytes = 5 * Math.ceil((be - bs) / 65535) + (be - bs);
@@ -1461,21 +1569,43 @@ function squeezeImage(rgba, width, height) {
     // match) get 512; other large streams stay at 256 (their filtered
     // residuals are less repetitive, chain 512 gains ~nothing there).
     // Small streams keep the v7 policy (palette 1024, other 512).
-    const small = best.filtered.length <= 1048576;
-    const maxChain = small
+    // v10 recipe (all rules key on stream properties, never instance ids):
+    // unigram init only for LARGE brute streams (i003/i006-type: the
+    // literal-heavy basin; it hurts small grey-brute and is noise elsewhere);
+    // a unigram stream needs only chain 64; passes=3 and reparsePasses=3
+    // for every stream (batch 8/9: passes 4 / reparse 5 cost +6.5 s of CPU
+    // for only −393 B); blocks are 512 KiB
+    // except a large brute RGB stream (i006-type: heterogeneous rich data
+    // wants local tables), which keeps 128 KiB; small streams use 256 KiB.
+    const large = best.filtered.length > 1048576;
+    const small = !large;
+    const unigram = large && best.choice === 'brute';
+    // baseChain is the v9-rule chain; a unigram stream walks only 64 steps
+    // at uncovered positions, but covered positions keep the v9-rule depth
+    // (the shift pair's source lives far back in the chain — measured:
+    // coveredChain 64 instead of 256 costs +680 B on i003, +140 B on i006).
+    const baseChain = small
       ? (best.form.colourType === 3 ? 1024 : 512)
       : (banded ? 256 : (best.choice === 0 ? 512 : 256));
+    const maxChain = unigram ? 64 : baseChain;
+    const blockBytes = large && best.choice === 'brute' && best.form.colourType === 2
+      ? 131072
+      : large ? 524288 : 262144;
     const opt = deflateV6(best.filtered, {
       hashBits: 17,
       maxChain,
-      K: 64,
-      passes: 4,
+      K: 48,
+      passes: 3,
       subLens: 3,
       splitStep: 8192,
       splitMin: 4096,
       splitDepth: 1,
       reparse: true,
-      reparsePasses: 5,
+      reparsePasses: 3,
+      initTables: unigram ? 'unigram' : 'fixed',
+      blockBytes,
+      coveredThresh: 3,
+      coveredChain: baseChain,
     });
     idat = opt;
     // zlib-9 fallback only when the optimal parse looks weak: on practice
