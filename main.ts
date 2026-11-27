@@ -1,3 +1,50 @@
+// png-squeeze-01-v11 — lossless PNG re-encoder for 1280x720 screenshots.
+// v11 changes vs v10 (all measured on the kit practice set, 1 CPU, this VM):
+//   * subLensFinal=4 on SMALL streams only (the zopfli-1 gap lever): zopfli-1
+//     beats our parse by 600-1,100 B on small instances because it takes
+//     fewer, longer matches and uses all length-code tops as sub-lengths.
+//     Trying every sub-length on every pass (subLens=4) costs +3.2 s; using
+//     it ONLY on the final DP pass (when the tables are accurate) keeps 77%
+//     of the gain for ~40% of the time. Small only: on large streams the
+//     same lever costs +3.8 s for only -468 B (138 pts/s — small-stream bytes
+//     are worth 3-6 pts/B, large-stream bytes 0.45-1.5). Measured (small):
+//     -442 B; with passes 4/reparse 4 (below) -570 B, ~+2,015 score points.
+//   * Small-stream passes 4 + reparsePasses 4 (was 3/3): -157 B for ~+0.3 s
+//     on small streams (their DP is cheap); large streams keep 3/3.
+//   * Deep chain, funded (the corrected v10 finding): chain 1024 at 512 KiB
+//     blocks gains -1,922 B on i007 and -933 B on i002 — the v10 note's
+//     "gain lives only at 128 KiB" was WRONG (exp5 captured coveredChain
+//     BEFORE maxChain was bumped, so 99.9% of positions still walked 256).
+//     Full chain 1024 costs +8 s (unaffordable), but capping the walk at 256
+//     steps ONLY where the shifted match is already long (coveredThresh 32)
+//     keeps most of the gain: t32-c256 gives i007 -813 B, i002 -354 B for
+//     +~1.8 s (884 pts/s, the best big-stream ratio). Applied only to large
+//     filter-0 banded streams (the measured profile); uncovered positions
+//     still walk the full 1024.
+//   * Screening funding (pays for the above): 'minsum' dropped from every
+//     filter list (it never wins anywhere — loses by 2,000-14,000 B on every
+//     practice instance; it IS picked by one band of i003's band45, so the
+//     banded stream changes trivially there) and b90 is built only when the
+//     b45 gain is >= 2% of the screen (b90 won only on i002, whose b45 gain
+//     was 5.1%; i003/i007 at 0.66%/0.55% kept b45). Together ~-1.3 s.
+//   * hashBits 17 -> 18: byte-identical output on all 8 practice instances,
+//     ~4% faster collect at deep chains (fewer false hash collisions).
+//   * CUT (measured, not taken): joint parse+split iteration (re-split after
+//     reparse: -12 B for +1.8 s — split points are stable after reparse);
+//     greedy-init (+7/-44/+32/+35 B, no basin change on small streams);
+//     unigram init on small streams (+41/+1,513/+40/-1 B — hurts grey-brute);
+//     chain 4096/2048 on small streams (-1,230 B for +25 s, i004 alone +15 s);
+//     breakAt 64/96 and stale limits with deep chains (kill the gain);
+//     covered-limit thresh 64/128 at chain 256 (worse pts/s than t32-c256);
+//     subLens 2 (slower AND worse); chain 512 (only -768 B for +1.4 s);
+//     palette 'brute' filter (worse than filter 0 everywhere); brute level-1
+//     scoring (different streams, no faster); splitDepth 2 (0/-35 B).
+//   * Honest assessment: v11 projects ~768k local (+~3,600 over v10) at a
+//     wall a little above v10's 34.1 s — see VERIFICATION-v11.md for the
+//     measured wall. Still ~27k below the prize line (~795k) and ~38k below
+//     rank 1: the remaining gap is zopfli-grade joint iteration + deep chains
+//     the 60 s wall cannot fund in JS.
+
 // png-squeeze-01-v10 — lossless PNG re-encoder for 1280x720 screenshots.
 // v10 changes vs v9 (all measured on the kit practice set, 1 CPU, this VM):
 //   * Unigram initial tables (THE v10 lever, +~7,400 score points). Pass 1
@@ -520,7 +567,7 @@ function candidateForms(rgba) {
   if (colours !== null) {
     for (const [order, filters] of [
       ['count', [0]],
-      ['luminance', [0, 'minsum']],
+      ['luminance', [0]],
     ]) {
       const p = buildPaletteForm(rgba, colours, order);
       forms.push({ colourType: 3, bpp: 1, samples: p.indices, plte: p.plte, trns: p.trns, filters });
@@ -546,7 +593,7 @@ function candidateForms(rgba) {
     samples: channelSamples(rgba, colourType),
     plte: null,
     trns,
-    filters: [0, 1, 2, 4, 'minsum', 'brute'],
+    filters: [0, 1, 2, 4, 'brute'],
   });
   return forms;
 }
@@ -940,21 +987,27 @@ function collectPairs(data, bs, be, state, maxChain, K, bufs, opts) {
 // in that code. (v6 used the code BASES instead — e.g. for L=100 it tried 99,
 // same code as 100 hence useless, and 83, dominated by 98 at the same cost.)
 // Precomputed once: SUB1T/SUB2T/SUB3T[L] = the three largest code-tops < L.
+// v11: SUBALL[L] = every length-code top below L (for subLens>=4: try all of
+// them, like zopfli's optimal parse, instead of only the top 3).
 const CODE_TOP = new Int16Array(29);
 for (let c = 0; c < 29; c++) CODE_TOP[c] = LEN_BASE[c] + (1 << LEN_EXTRA[c]) - 1;
 const SUB1T = new Int16Array(259);
 const SUB2T = new Int16Array(259);
 const SUB3T = new Int16Array(259);
+const SUBALL = new Array(259);
 for (let L = 3; L <= 258; L++) {
   let s1 = 0, s2 = 0, s3 = 0;
+  const all = [];
   for (let b = 0; b < 29; b++) {
     const t = CODE_TOP[b];
     if (t >= L) break;
     s3 = s2; s2 = s1; s1 = t;
+    all.push(t);
   }
   SUB1T[L] = s1;
   SUB2T[L] = s2;
   SUB3T[L] = s3;
+  SUBALL[L] = all;
 }
 
 function relaxMatch(cost, endLen, endDist, i, L, D, ci, litBits, distBits) {
@@ -1006,6 +1059,15 @@ function dpParse(data, bs, be, pairs, K, litBits, distBits, scratch, subLens, pa
       if (subLens >= 3) {
         const s3 = SUB3T[L];
         if (s3 >= 3) relaxMatch(cost, endLen, endDist, i, s3, D, ci, litBits, distBits);
+      }
+      if (subLens >= 4) {
+        // v11: every length-code top below L. SUBALL is ascending, so the
+        // last three entries are SUB1T/SUB2T/SUB3T (already relaxed above);
+        // relax the rest.
+        const all = SUBALL[L];
+        for (let q = 0; q < all.length - 3; q++) {
+          relaxMatch(cost, endLen, endDist, i, all[q], D, ci, litBits, distBits);
+        }
       }
     }
   }
@@ -1092,7 +1154,10 @@ function parseBlock(data, bs, be, state, opts, pairBufs, scratch) {
     const t = tablesFromTokens(tokens);
     litBits = t.litBits;
     distBits = t.distBits;
-    tokens = dpParse(data, bs, be, pairBufs, opts.K, litBits, distBits, scratch, opts.subLens || 0);
+    // v11: subLensFinal — the extra sub-lengths only matter on the final pass
+    // (when the tables are accurate); earlier passes use plain subLens.
+    const sl = (pass === opts.passes - 1 && opts.subLensFinal !== undefined) ? opts.subLensFinal : (opts.subLens || 0);
+    tokens = dpParse(data, bs, be, pairBufs, opts.K, litBits, distBits, scratch, sl);
   }
   return tokens;
 }
@@ -1113,7 +1178,8 @@ function parsePart(data, ps, pe, pairBufs, blockBs, opts, scratch, passes) {
     const t = tablesFromTokens(tokens);
     litBits = t.litBits;
     distBits = t.distBits;
-    tokens = dpParse(data, ps, pe, pairBufs, opts.K, litBits, distBits, scratch, opts.subLens || 0, blockBs);
+    const sl = (pass === passes - 1 && opts.subLensFinal !== undefined) ? opts.subLensFinal : (opts.subLens || 0);
+    tokens = dpParse(data, ps, pe, pairBufs, opts.K, litBits, distBits, scratch, sl, blockBs);
   }
   return tokens;
 }
@@ -1549,10 +1615,20 @@ function squeezeImage(rgba, width, height) {
     const b45 = bandedStream(bestStreams, width, height, best.form.bpp, 45);
     const s45 = deflateSync(b45, SCREEN_OPTS).length;
     if (bestScreen - s45 >= 0.005 * bestScreen) {
-      const b90 = bandedStream(bestStreams, width, height, best.form.bpp, 90);
-      const s90 = deflateSync(b90, SCREEN_OPTS).length;
-      const bandedStreamBytes = s90 <= s45 ? b90 : b45;
-      const sBand = Math.min(s45, s90);
+      // v11: b90 is BUILT only when b45's gain is >= 2% of the screen (b90
+      // won only on i002, whose b45 gain was 5.1%; i003/i007 at 0.66%/0.55%
+      // kept b45). The 0.5% gate still decides whether banding applies at
+      // all — raising it to 2% here would silently drop banding for i003/i007.
+      let bandedStreamBytes = b45;
+      let sBand = s45;
+      if (bestScreen - s45 >= 0.02 * bestScreen) {
+        const b90 = bandedStream(bestStreams, width, height, best.form.bpp, 90);
+        const s90 = deflateSync(b90, SCREEN_OPTS).length;
+        if (s90 <= s45) {
+          bandedStreamBytes = b90;
+          sBand = s90;
+        }
+      }
       best.filtered = bandedStreamBytes;
       bestScreen = sBand;
       best.size = sBand + overheadBytes(best.form);
@@ -1580,6 +1656,10 @@ function squeezeImage(rgba, width, height) {
     const large = best.filtered.length > 1048576;
     const small = !large;
     const unigram = large && best.choice === 'brute';
+    // v11: deep chain for large filter-0 banded streams (i002/i007-type):
+    // uncovered positions walk the full 1024, covered positions (shifted
+    // match already >= 32 long) are capped at 256 — keeps most of the
+    // chain-1024 gain for ~1/4 of its time (measured: 884 pts/s).
     // baseChain is the v9-rule chain; a unigram stream walks only 64 steps
     // at uncovered positions, but covered positions keep the v9-rule depth
     // (the shift pair's source lives far back in the chain — measured:
@@ -1591,21 +1671,23 @@ function squeezeImage(rgba, width, height) {
     const blockBytes = large && best.choice === 'brute' && best.form.colourType === 2
       ? 131072
       : large ? 524288 : 262144;
+    const deepChain = large && !unigram && best.choice === 0 && banded;
     const opt = deflateV6(best.filtered, {
-      hashBits: 17,
-      maxChain,
+      hashBits: 18,
+      maxChain: deepChain ? 1024 : maxChain,
       K: 48,
-      passes: 3,
+      passes: small ? 4 : 3,
       subLens: 3,
+      subLensFinal: small ? 4 : undefined,
       splitStep: 8192,
       splitMin: 4096,
       splitDepth: 1,
       reparse: true,
-      reparsePasses: 3,
+      reparsePasses: small ? 4 : 3,
       initTables: unigram ? 'unigram' : 'fixed',
       blockBytes,
-      coveredThresh: 3,
-      coveredChain: baseChain,
+      coveredThresh: deepChain ? 32 : 3,
+      coveredChain: deepChain ? 256 : baseChain,
     });
     idat = opt;
     // zlib-9 fallback only when the optimal parse looks weak: on practice
