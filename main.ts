@@ -1,6 +1,8 @@
 // png-squeeze-01-v13 — lossless PNG re-encoder for 1280x720 screenshots.
 // v13 changes vs v12 (all measured on the kit practice set, 1 CPU, this VM;
-// entry file sizes TBD by grade-local):
+// grade-local 771,300 (+793); entry file sizes i001 11,185, i002 44,161,
+// i003 90,906, i004 96,279, i005 15,251, i006 157,654, i007 57,304,
+// i008 22,620 — total -705 B vs v12):
 //   * findSplits BUG FIX (the v13 find): the shipped entry hardcoded
 //     MIN_PART 4096 / STEP 8192, ignoring the SPLIT_STEP/SPLIT_MIN
 //     globals — v12's documented small-stream splitStep 4096 and every
@@ -13,6 +15,11 @@
 //     large 4096/2048 depth 1; large unigram RGB (i006-type) 2048/1024.
 //     Unigram RGBA (i003-type) 4096/2048 — finer HURT its real band22
 //     stream by +17 B in the entry.
+//   * subLensFinal=4 on large filter-0 banded (deep-chain) streams:
+//     -332 B entry (i002+i007 hold most of the slf4-all gain). Briefly
+//     CUT for the wall, then RESTORED: direct wall runs show it costs
+//     ~0 s (37.2/38.1 s with it vs 37.9/38.2 s without — the harness DP
+//     delta was throttling noise).
 //   * CUT (measured, v13): subLensFinal=4 on large unigram streams
 //     (-156 B, unclear cost, unmeasured in entry); joint parse<->split
 //     resplit (-5 B fine, -29 B xfine); K64 on large (-31 B for
@@ -23,12 +30,14 @@
 //     deep chains are byte-efficient, do not fund with them); split
 //     1024/512 on large (-43 B more than xfine for +10 s); xxfine
 //     splits on small (-92 B entry for ~+1 s).
-//   * Wall: TBD by direct runs (v12: 36.2-36.8 s). The +5,000-pt target
-//     was NOT reached: the wall-safe gains total only ~+400-500 pts
-//     (harness); the remaining levers (slf4-all, i004 chain 3072,
-//     xxfine large) all cost +4-10 s each and would push the wall past
-//     ~42 s — a dead entry. v13 is still ~28k below the prize line;
-//     see VERIFICATION-v13.md.
+//   * Wall: direct 37.8-38.3 s, RSS 358-435 MiB (v12: 36.2-36.8 s).
+//     Sits ON v3's fatal line (~38 s local timed out live) — see
+//     VERIFICATION-v13.md before submitting. The +5,000-pt target was
+//     NOT reached: the wall-safe gains total +793 pts; the remaining
+//     levers (slf4 on unigram streams, i004 chain 3072, xxfine large)
+//     all cost +4-10 s each and would push the wall past ~42 s — a dead
+//     entry. v13 is still ~28.7k below the prize line; see
+//     VERIFICATION-v13.md.
 // v12 changes vs v11 (all measured on the kit practice set, 1 CPU, this VM):
 //   * DataView dword match extension (extMode 2), hoisted out of the
 //     per-position loop: byte-identical output on all 8 practice instances,

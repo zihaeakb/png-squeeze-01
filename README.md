@@ -5,7 +5,7 @@ Lossless PNG re-encoder for 1280×720 screenshots (make.fun bounty
 
 - Practice score (kit scorer, local): **771,300** — 8/8 exact, passed=1,
   L1 regrade reproduced byte-for-byte; two direct runs byte-identical.
-  Entry size 86,857 bytes over 2 files.
+  Entry size 87,451 bytes over 2 files.
 - Runtime: **direct wall 37.8–38.3 s, user 38.2–38.7 s, peak RSS
   358–435 MiB** (limit 60 s wall / 512 MiB). **Wall risk (read before
   submitting)**: 38 s local is ~1.5 s over v12 (36.5 s) and sits ON
