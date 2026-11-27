@@ -1,29 +1,49 @@
-// png-squeeze-01-v8 — lossless PNG re-encoder for 1280x720 screenshots.
-// v8 changes vs v7 (all measured on the kit practice set, 1 CPU, this VM):
-//   * K 12 -> 64 Pareto pairs per position. The DP is cheap; the chain walk
-//     is paid once and K only relaxes more already-collected candidates.
-//     Measured: -1,613 B on the full set (K24 -1,224; K32 -1,467; K48 -1,581;
-//     K96 -1,630 — saturating). ~free in time.
-//   * Deep chain for large RAW streams: when the winning filter choice is 0
-//     (raw bytes), the stream is pixel-aligned and the 3-byte prefix chain
-//     is long, so a 256 cap truncates it before the far long match. Chain
-//     512 for large filter-0 streams; other large streams stay 256 (their
-//     filtered residuals are less repetitive: at chain 1024, i003 -247 B and
-//     i006 -42 B vs i002 -1,089 B and i007 -1,821 B). The rule keys on the
-//     winning filter choice, NOT on instance ids, so it transfers to the
-//     scored set. Measured: -675 B on top of K24.
-//   * Re-parse passes 3 -> 5. Measured: -335 B.
-//   * Total vs v7 entry (IDAT 519,471): 517,523 (-1,948 B), score ~748,957
-//     vs v7's 745,710 (+3,247).
-//   * CUT (measured): split step 4K/2K (-219 B but +2-3 s CPU), chain 1024
-//     for all small streams (-555 B but ~+2 s), adaptive chain (loses
-//     0.26-1.59 B per ms saved), hash4 (worse bytes AND slower), brute
-//     filter level 1 vs 4 (~0.5 s saved), P5 (-306 B for +2 s). Stream
-//     confirmed optimal: under zopfli-1 filter 0 wins i007 by 14k B and
-//     i002 by 755 B over the next choice; under this encoder filter 0 beats
-//     brute by 630 B on i002 and 13,870 B on i007.
-//   * v7 scored 745,710 local (submitted live 27 Nov, grading); v8 must
+// png-squeeze-01-v9 — lossless PNG re-encoder for 1280x720 screenshots.
+// v9 changes vs v8 (all measured on the kit practice set, 1 CPU, this VM):
+//   * Multi-band filter choice (NEW, the one fundamental v9 lever): the
+//     winning filtered stream is re-built band by band (45 rows, then 90
+//     rows if 45 looks promising): each band picks the best of the six
+//     filter strategies by the real zlib-6 size of that band, with the
+//     preceding 32 KiB as dictionary. Screenshots are regional — a title
+//     bar wants filter 1/2, a flat area wants filter 0, text wants brute —
+//     so one filter for the whole image leaves bytes on the table. Measured
+//     under the optimal encoder: i002 band90 -3,684 B, i003 band45 -1,226 B,
+//     i007 band45 -353 B (total -5,263 B, ~+8,700 score points). The banded
+//     stream is used only for LARGE streams (>1 MiB filtered) and only when
+//     its zlib-6 gain is >= 0.5% of the winner's screen — smaller gains do
+//     not transfer to the optimal encoder (measured: i006 banded +745 B
+//     worse, i005 small-stream banding +204 B worse, i001 +20 B worse).
+//     Band assemblies reuse the screening streams (no extra applyFilters);
+//     cost ~1.4 s over the whole set. A banded stream uses chain 256, not
+//     the filter-0 512: its residual bands make deep chains uneconomical
+//     (measured: banded 256 -> 512 costs +5,558 ms for only -1,119 B).
+//     Net vs v8 on practice: -4,444 B IDAT (i002 -3,075, i003 -1,226,
+//     i007 -143) at ~v8's runtime (assemblies +1.4 s, deflate -0.9 s).
+//   * CUT (measured, not taken): covered-skip chain walk (saves ~2x collect
+//     time but +3,503 B on i007 — far long matches at "covered" positions
+//     matter); hash4 (no faster, +65..+884 B — 3-byte matches matter);
+//     greedy-init DP start (i006 166,327 vs 166,208 — the DP does NOT sit in
+//     a bad fixed point; zopfli-15's edge is joint parse+split iteration,
+//     not the start); entropy-brute filter (worse than zlib-4 brute on all 4
+//     big instances); fixed filter 3 (far worse everywhere); chain 1024 for
+//     large filter-0 streams (i007 -1,655 B but +3.0 s — unaffordable in the
+//     wall budget; the bytes are real but the time is not there, see below);
+//     chain 2048 (0.07 B/ms); passes 5+ (still improving per-block but the
+//     re-parse already captures it: full-set 4 -> 15 is only -221 B);
+//     breakAt 258 (-164 B for +1.8 s); small-stream banding (does not
+//     transfer); finer block splits (4K/2K: -219 B for +2-3 s, still bad).
+//   * Honest assessment: v9 lands ~756k, still ~32k below the prize
+//     line (rank 50 ~788,539) and ~49k below rank 1. The remaining gap is
+//     deflate quality: zopfli-15 reaches 485,888 IDAT on these streams vs
+//     our ~512,000 — its joint parse+table+split iteration converges to a
+//     literal-heavy parse ours does not reach (our per-block passes keep
+//     improving through pass 7 but the split+reparse pipeline caps the
+//     gain). Closing that needs a joint parse/split iteration that does not
+//     fit the ~35 s wall budget. v9 is worth submitting (clear +~7,400 over
+//     v8, same wall class) — expect roughly rank 150-170, no prize.
+//   * v8 scored 748,957 local (submitted live 28 Nov, grading); v9 must
 //     beat it clearly to be submitted.
+
 
 // make.fun bounty "Squeeze screenshots into the smallest PNG, 27 November
 // 2026". Node 22, no dependencies, no I/O outside /input, /output, /bot and
@@ -1348,19 +1368,87 @@ const SCREEN_OPTS = { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRAT
 let optimalBytesUsed = 0;
 const OPTIMAL_BYTE_BUDGET = 24 * 1024 * 1024;
 
+// v9: build a multi-band filtered stream. `streams` maps each filter choice
+// of the winning form to its full filtered stream (built during screening).
+// Each band of `bandRows` rows takes the filter whose band bytes deflate
+// smallest under zlib-6, with the preceding 32 KiB of the assembled stream
+// as the dictionary (so cross-band matches within the window still count).
+// Deterministic: no clock, no randomness; the same input always picks the
+// same filters.
+function bandedStream(streams, width, height, bpp, bandRows) {
+  const stride = width * bpp;
+  const rowLen = stride + 1;
+  const out = new Uint8Array(height * rowLen);
+  const keys = Object.keys(streams);
+  for (let b = 0; b < Math.ceil(height / bandRows); b++) {
+    const y0 = b * bandRows;
+    const y1 = Math.min(height, y0 + bandRows);
+    const at = y0 * rowLen;
+    const ctx = out.subarray(Math.max(0, at - BRUTE_WINDOW), at);
+    let bestKey = keys[0];
+    let bestLen = Infinity;
+    for (const k of keys) {
+      const seg = streams[k].subarray(y0 * rowLen, y1 * rowLen);
+      const n = deflateSync(
+        seg,
+        ctx.length === 0
+          ? { level: 6, memLevel: 8 }
+          : { level: 6, memLevel: 8, dictionary: ctx },
+      ).length;
+      if (n < bestLen) {
+        bestLen = n;
+        bestKey = k;
+      }
+    }
+    out.set(streams[bestKey].subarray(y0 * rowLen, y1 * rowLen), y0 * rowLen);
+  }
+  return out;
+}
+
 function squeezeImage(rgba, width, height) {
   let best = null;
   let bestScreen = 0; // zlib-6 size of the winning filtered stream (no overhead)
+  let bestStreams = null; // choice -> filtered stream, for the winning form
   for (const form of candidateForms(rgba)) {
     const overhead = overheadBytes(form);
+    const streams = {};
     for (const choice of form.filters) {
       const filtered = applyFilters(form.samples, width, height, form.bpp, choice);
+      streams[choice] = filtered;
       const screen = deflateSync(filtered, SCREEN_OPTS).length;
       const size = screen + overhead;
       if (best === null || size < best.size) {
         best = { form, filtered, size, choice };
         bestScreen = screen;
+        bestStreams = streams;
       }
+    }
+  }
+  // v9: multi-band filter choice, large streams only. Rebuild the winning
+  // stream band by band (45 rows first; 90 rows only if 45 already looks
+  // promising), each band taking the best filter by its real zlib-6 size
+  // with the preceding 32 KiB as dictionary. Apply only when the gain is
+  // >= 0.5% of the winner's screen: smaller gains do not transfer to the
+  // optimal encoder (measured on practice: i006 banded +745 B worse,
+  // small-stream banding +20..+204 B worse). best.choice is left as the
+  // original winner's choice, so the chain rule below still keys on it.
+  // A banded stream uses chain 256, not the filter-0 512: its residual
+  // bands make deep chains uneconomical (measured on banded streams,
+  // 256 -> 512 costs +5,558 ms for only -1,119 B, 0.20 B/ms; the pure
+  // filter-0 streams keep v8's 512).
+  let banded = false;
+  if (best.filtered.length > 1048576) {
+    const b45 = bandedStream(bestStreams, width, height, best.form.bpp, 45);
+    const s45 = deflateSync(b45, SCREEN_OPTS).length;
+    if (bestScreen - s45 >= 0.005 * bestScreen) {
+      const b90 = bandedStream(bestStreams, width, height, best.form.bpp, 90);
+      const s90 = deflateSync(b90, SCREEN_OPTS).length;
+      const bandedStreamBytes = s90 <= s45 ? b90 : b45;
+      const sBand = Math.min(s45, s90);
+      best.filtered = bandedStreamBytes;
+      bestScreen = sBand;
+      best.size = sBand + overheadBytes(best.form);
+      banded = true;
     }
   }
   let idat = null;
@@ -1376,7 +1464,7 @@ function squeezeImage(rgba, width, height) {
     const small = best.filtered.length <= 1048576;
     const maxChain = small
       ? (best.form.colourType === 3 ? 1024 : 512)
-      : (best.choice === 0 ? 512 : 256);
+      : (banded ? 256 : (best.choice === 0 ? 512 : 256));
     const opt = deflateV6(best.filtered, {
       hashBits: 17,
       maxChain,
