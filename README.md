@@ -1,25 +1,23 @@
-# png-squeeze-01
+# png-squeeze-01 — v5
 
-[![make.fun bounty](https://make.fun/badge/png-squeeze-01-run-20261127.svg)](https://make.fun/bounty/png-squeeze-01-run-20261127)
-[![rank](https://make.fun/badge/png-squeeze-01-run-20261127/zihaeakb/png-squeeze-01/rank.svg)](https://make.fun/bounty/png-squeeze-01-run-20261127)
-[![reward](https://make.fun/badge/png-squeeze-01-run-20261127/zihaeakb/png-squeeze-01/reward.svg)](https://make.fun/bounty/png-squeeze-01-run-20261127)
+Lossless PNG re-encoder for 1280×720 screenshots (make.fun bounty
+"Squeeze screenshots into the smallest PNG, 27 November 2026").
 
-A lossless PNG re-encoder for 1280×720 screenshots, written for make.fun's
-["Squeeze screenshots into the smallest PNG, 27 November 2026"](https://make.fun/bounty/png-squeeze-01-run-20261127)
-bounty ($100 in USDC).
+- Practice score (kit scorer, local): **718,851** — 8/8 exact, passed=1,
+  reproduced byte-for-byte across two runs.
+- Runtime: ~32 s on this VM (1 CPU); v4 was ~28 s.
+- v5 vs v4 (714,563): adaptive block splitting after the optimal parse
+  (each 128 KiB block's tokens split where per-part Huffman tables win)
+  + large-stream hash chain 32 → 128. Measured +4,288 points.
+- Pipeline: own PNG decode, colour-form + per-row filter screening with
+  zlib level 6, re-encode with min(zlib level 9, own optimal-parse deflate
+  in the manner of zopfli). No dependencies, no clock, no randomness.
 
-`main.ts` (Node 22, no dependencies) reads every instance under `/input/<id>/`
-and writes a smallest-possible lossless PNG to `/output/<id>/image.png`:
-it decodes the stored RGBA PNG, analyses the pixels (palette ≤ 256 colours,
-all-grey, all-opaque, single transparent key), tries candidate colour forms
-with per-row filter choices (fixed, minimum-sum, and brute force by real
-deflated row size), screens them at zlib level 6, and re-encodes the winner
-with the smaller of zlib level 9 and an own optimal-parse deflate (hash-chain
-LZ77 + forward dynamic programming over literal/match choices + optimal
-Huffman tables per 128 KiB block, in the manner of zopfli), with a hybrid
-chain policy (chain 1024 for filtered streams ≤ 1 MiB, 32 above) and a
-24 MB optimal-parse byte budget across the set. Deterministic: no clock,
-no randomness, no environment reads.
+## Ceiling note
 
-Local practice-set score: **714,563** (house fixed-paeth baseline 420,399),
-8/8 answered, ~28 s for the set, byte-identical across runs.
+A 1,000,000 score needs every instance at scale_bytes/2 (total ≤ 291,036 B
+on the practice set). That is not reachable: even a lower bound that assumes
+impossible 1-bit Huffman codes caps the score at 986,911, and the best
+measured deflate (zopfli, 1 iteration) reaches only 777 on these streams;
+the reference scores ~760–790 and oxipng ~789–802 (RULES.txt). Realistic
+ceiling ≈ 800–810. v5 chases rank 1 toward it.
