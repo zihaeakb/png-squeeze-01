@@ -1,4 +1,4 @@
-// png-squeeze-01-v4 — lossless PNG re-encoder for 1280x720 screenshots.
+// png-squeeze-01-v5 — lossless PNG re-encoder for 1280x720 screenshots.
 // make.fun bounty "Squeeze screenshots into the smallest PNG, 27 November
 // 2026". Node 22, no dependencies, no I/O outside /input, /output, /bot and
 // /tmp, no clock, no randomness, no environment reads as a source of
@@ -19,29 +19,30 @@
 //      programming over literal/match choices + optimal Huffman tables per
 //      128 KiB block, in the manner of zopfli), written from scratch here.
 //
-// v4 changes vs v3 (all measured on the kit practice set, 1 CPU, this VM):
-//   * Hash-chain budget is hybrid, by filtered-stream size: streams up to
-//     1 MiB (flat/palette and grey images) keep the deep 1024-entry chain —
-//     their periodic rows only match far back in the chain — while larger
-//     streams (rich RGB / alpha RGBA, 2.7-3.7 MiB) use a 32-entry chain
-//     (v3 used 256). Measured: 38.0 s / 717,637 (v3) -> 29.2 s / 714,563.
-//   * HASH_BITS 16 (was 15): shorter chains, same score (+10 points).
-//   * Palette 'luminance' form no longer tries the 'brute' filter: measured
-//     never to win for palette forms on this set (score unchanged, -1.4 s).
-//   * Adler-32 processes 4 bytes per step (verified byte-identical to the
-//     byte loop on random buffers, including 5552-byte block boundaries).
-//   * Screening stays at zlib level 6: levels 1/3/4 mis-rank the filter
-//     choice on rich/grey images (measured -7,478 points). The fixed
-//     filters are kept: dropping them collapses the alpha image i007 by
-//     -174k points. Dropping 'brute' everywhere costs -5,705 points.
-//   * WHY v4 exists: v3 was REJECTED by the grader (run_completes: the grade
-//     run ended timeout) despite 37 s locally — the grader's 1-CPU sandbox
-//     is slower than this VM, so v4 trades ~3,000 practice points for a
-//     ~27% runtime cut and a much larger safety margin under the 60 s wall.
+// v5 changes vs v4 (all measured on the kit practice set, 1 CPU, this VM):
+//   * Adaptive block splitting (zopfli-style): after the optimal parse, each
+//     128 KiB block's token stream is split where per-part Huffman tables
+//     reduce total bits (split points every 16 KiB of input, parts >= 8 KiB,
+//     at most 2 splits per block). Measured: -1,734 B at the same chain.
+//   * Large-stream chain 32 -> 128: the deeper chain finds the far matches
+//     that splitting then exploits (i003 -1,741 B, i006 -2,752 B vs chain 32
+//     with splitting). Chain 256 adds only 849 B more; not worth the time.
+//   * Everything else is v4: same screening (zlib-6), same filter search,
+//     same optimal-parse DP, same byte budget. v5 reuses v4's verified code;
+//     only the block emission and the large-stream chain changed.
+//   * WHY v5 exists: v4 scored 714,563 live (rank 568/2758); top 1 is
+//     800,545. The gap is deflate quality: the reference zopfli-grade
+//     compressor scores ~760-790 and oxipng ~789-802 on this data (RULES.txt).
+//     v5 closes part of that gap with block splitting + a deeper chain.
+//     A 1,000,000 score is NOT reachable: it needs every instance at
+//     scale_bytes/2 (total <= 291,036 B), but even a lower bound that assumes
+//     impossible 1-bit Huffman codes caps the score at 986,911, and the best
+//     measured deflate (zopfli, 1 iteration) reaches only 777 on these
+//     streams. Realistic ceiling ~800-810; v5 chases rank 1 toward it.
+//     (Ceiling proof: out/ceiling-1m.md in the v5 work notes.)
 //
-// Local verification (kit scorer, practice set): score 714,563, 8/8 exact,
-// passed=1, ~27.8 s CPU single-core, peak RSS ~320-360 MB, byte-identical
-// across three runs. v2 live scored 710,710; v4 stays +3,853 above it.
+// Local verification (kit scorer, practice set): score TBD, 8/8 exact,
+// passed=1. v4 live scored 714,563; v5 must beat it clearly to be submitted.
 
 import { deflateSync, inflateSync, constants } from 'node:zlib';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -1041,6 +1042,86 @@ function adler32(data) {
 
 // Deflate `data` (Uint8Array) with optimal parsing. Returns a zlib stream.
 // `maxChain` bounds the hash-chain walk in findMatches.
+
+// ---------------------------------------------------------------------------
+// v5: adaptive block splitting (zopfli-style). After the optimal parse produces
+// tokens for a 128 KiB block, try splitting the token stream so each part gets
+// its own Huffman tables; keep splits that reduce total bits. Tokens are
+// unchanged (no re-parse). Measured: -1,734 B vs v4 on the practice set at the
+// same chain, and it unlocks more of the deeper chain's gain on large streams.
+// ---------------------------------------------------------------------------
+function rangeCost(tokens) {
+  const fs = tokenStats(tokens, FIXED_LIT_LEN, FIXED_DIST_LEN);
+  let litLen = huffmanLengths(fs.freqLit, 15);
+  let distLen = huffmanLengths(fs.freqDist, 15);
+  if (litLen === null) litLen = FIXED_LIT_LEN;
+  if (distLen === null) distLen = FIXED_DIST_LEN;
+  let anyDist = false;
+  for (let i = 0; i < 30; i++) if (distLen[i] > 0) anyDist = true;
+  if (!anyDist) { distLen = distLen.slice(); distLen[0] = 1; }
+  const stats = tokenStats(tokens, litLen, distLen);
+  const dyn = planDynamic(tokens, litLen, distLen, stats.bits);
+  const dynBits = dyn === null ? Infinity : dyn.bits;
+  const fixBits = fixedBits(tokens);
+  return { bits: Math.min(dynBits, fixBits), dyn, litLen, distLen, fixBits };
+}
+function emitRange(bw, tokens, isFinal) {
+  const { dyn, litLen, distLen, fixBits } = rangeCost(tokens);
+  if (dyn !== null && dyn.bits <= fixBits) {
+    const litCodes = canonicalCodes(litLen).codes;
+    const distCodes = canonicalCodes(distLen).codes;
+    bw.writeBits(isFinal ? 1 : 0, 1);
+    bw.writeBits(2, 2);
+    bw.writeBits(dyn.hlit - 257, 5);
+    bw.writeBits(dyn.hdist - 1, 5);
+    bw.writeBits(dyn.hclen - 4, 4);
+    for (let k = 0; k < dyn.hclen; k++) bw.writeBits(dyn.clLen[CL_ORDER[k]], 3);
+    const nseq = dyn.seq.length / 3;
+    for (let s = 0; s < nseq; s++) {
+      const sym = dyn.seq[s * 3];
+      bw.writeCode(dyn.clCodes[sym], dyn.clLen[sym]);
+      bw.writeBits(dyn.seq[s * 3 + 1], dyn.seq[s * 3 + 2]);
+    }
+    emitTokens(bw, tokens, litCodes, litLen, distCodes, distLen);
+  } else {
+    emitFixed(bw, tokens, isFinal);
+  }
+}
+function tokenBytePos(tokens) {
+  const ntok = tokens.length >> 2;
+  const pos = new Int32Array(ntok + 1);
+  for (let t = 0; t < ntok; t++) {
+    const d = tokens[t * 4 + 2];
+    if (d < 0) pos[t + 1] = pos[t] + 1;
+    else pos[t + 1] = pos[t] + LEN_BASE[tokens[t * 4] - 257] + tokens[t * 4 + 1];
+  }
+  return pos;
+}
+function findSplits(tokens, a, b, depth) {
+  const whole = rangeCost(tokens.subarray(a * 4, b * 4));
+  const pos = tokenBytePos(tokens.subarray(a * 4, b * 4));
+  const totalBytes = pos[pos.length - 1];
+  const MIN_PART = 8192;
+  const STEP = 16384;
+  let best = null;
+  for (let cutBytes = STEP; cutBytes + MIN_PART <= totalBytes; cutBytes += STEP) {
+    let lo = 0, hi = pos.length - 1;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (pos[mid] < cutBytes) lo = mid + 1; else hi = mid; }
+    const s = a + lo;
+    if (s <= a || s >= b) continue;
+    const cL = rangeCost(tokens.subarray(a * 4, s * 4)).bits;
+    const cR = rangeCost(tokens.subarray(s * 4, b * 4)).bits;
+    if (best === null || cL + cR < best.cost) best = { s, cost: cL + cR };
+  }
+  if (best === null || best.cost >= whole.bits) return [];
+  if (depth <= 0) return [best.s];
+  return [
+    ...findSplits(tokens, a, best.s, depth - 1),
+    best.s,
+    ...findSplits(tokens, best.s, b, depth - 1),
+  ];
+}
+
 function deflateOptimal(data, maxChain) {
   const n = data.length;
   if (n === 0) {
@@ -1071,25 +1152,9 @@ function deflateOptimal(data, maxChain) {
     for (let i = 0; i < 288; i++) litBits[i] = FIXED_LIT_LEN[i];
     for (let i = 0; i < 32; i++) distBits[i] = 5;
     const tokens = optimalParse(data, bs, be, litBits, distBits, state, maxChain);
-    const firstStats = tokenStats(tokens, FIXED_LIT_LEN, FIXED_DIST_LEN);
-    let litLen = huffmanLengths(firstStats.freqLit, 15);
-    let distLen = huffmanLengths(firstStats.freqDist, 15);
-    if (litLen === null) litLen = FIXED_LIT_LEN;
-    if (distLen === null) distLen = FIXED_DIST_LEN;
-    // A block with no matches still needs a transmittable distance code.
-    let anyDist = false;
-    for (let i = 0; i < 30; i++) if (distLen[i] > 0) anyDist = true;
-    if (!anyDist) {
-      distLen = distLen.slice();
-      distLen[0] = 1;
-    }
-    const stats = tokenStats(tokens, litLen, distLen);
-    const dynPlan = planDynamic(tokens, litLen, distLen, stats.bits);
-    const fBits = fixedBits(tokens);
     const storedBytes = 5 * Math.ceil((be - bs) / 65535) + (be - bs);
-    const dynBytes = dynPlan === null ? Infinity : Math.ceil(dynPlan.bits / 8);
-    const fixBytes = Math.ceil(fBits / 8);
-    if (storedBytes <= dynBytes && storedBytes <= fixBytes) {
+    const wholeCost = rangeCost(tokens).bits;
+    if (storedBytes <= Math.ceil(wholeCost / 8) && storedBytes <= Math.ceil(fixedBits(tokens) / 8)) {
       let at = bs;
       while (at < be) {
         const chunk = Math.min(65535, be - at);
@@ -1102,24 +1167,13 @@ function deflateOptimal(data, maxChain) {
         for (let k = 0; k < chunk; k++) bw.bytes.push(data[at + k]);
         at += chunk;
       }
-    } else if (dynPlan !== null && dynBytes <= fixBytes) {
-      const litCodes = canonicalCodes(litLen).codes;
-      const distCodes = canonicalCodes(distLen).codes;
-      bw.writeBits(isFinal ? 1 : 0, 1);
-      bw.writeBits(2, 2);
-      bw.writeBits(dynPlan.hlit - 257, 5);
-      bw.writeBits(dynPlan.hdist - 1, 5);
-      bw.writeBits(dynPlan.hclen - 4, 4);
-      for (let k = 0; k < dynPlan.hclen; k++) bw.writeBits(dynPlan.clLen[CL_ORDER[k]], 3);
-      const nseq = dynPlan.seq.length / 3;
-      for (let s = 0; s < nseq; s++) {
-        const sym = dynPlan.seq[s * 3];
-        bw.writeCode(dynPlan.clCodes[sym], dynPlan.clLen[sym]);
-        bw.writeBits(dynPlan.seq[s * 3 + 1], dynPlan.seq[s * 3 + 2]);
-      }
-      emitTokens(bw, tokens, litCodes, litLen, distCodes, distLen);
     } else {
-      emitFixed(bw, tokens, isFinal);
+      const cuts = findSplits(tokens, 0, tokens.length >> 2, 1);
+      const bounds = [0, ...cuts, tokens.length >> 2];
+      for (let p = 0; p < bounds.length - 1; p++) {
+        const part = tokens.subarray(bounds[p] * 4, bounds[p + 1] * 4);
+        emitRange(bw, part, isFinal && p === bounds.length - 2);
+      }
     }
     bs = be;
   }
@@ -1166,7 +1220,7 @@ function squeezeImage(rgba, width, height) {
     optimalBytesUsed += best.filtered.length;
     // Hybrid chain budget (see header): deep chain for small filtered
     // streams, short chain for large ones.
-    const opt = deflateOptimal(best.filtered, best.filtered.length <= 1048576 ? 1024 : 32);
+    const opt = deflateOptimal(best.filtered, best.filtered.length <= 1048576 ? 1024 : 128);
     if (opt.length < idat.length) idat = opt;
   }
   return encodeForm(width, height, best.form, idat);
