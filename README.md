@@ -17,9 +17,9 @@ deflated row size), screens them at zlib level 6, and re-encodes the winner
 with the smaller of zlib level 9 and an own optimal-parse deflate (hash-chain
 LZ77 + forward dynamic programming over literal/match choices + optimal
 Huffman tables per 128 KiB block, in the manner of zopfli), with a hybrid
-chain policy (chain 1024 for filtered streams ≤ 1 MiB, 256 above) and a
+chain policy (chain 1024 for filtered streams ≤ 1 MiB, 32 above) and a
 24 MB optimal-parse byte budget across the set. Deterministic: no clock,
 no randomness, no environment reads.
 
-Local practice-set score: **717,637** (house fixed-paeth baseline 420,399),
-8/8 answered, ~37 s for the set, byte-identical across runs.
+Local practice-set score: **714,563** (house fixed-paeth baseline 420,399),
+8/8 answered, ~28 s for the set, byte-identical across runs.
