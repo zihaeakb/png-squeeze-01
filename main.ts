@@ -1,4 +1,20 @@
-// png-squeeze-01-v5 — lossless PNG re-encoder for 1280x720 screenshots.
+// png-squeeze-01-v7 — lossless PNG re-encoder for 1280x720 screenshots.
+// v7 changes vs v6 (all measured on the kit practice set, 1 CPU, this VM):
+//   * Corrected sub-lengths: code TOPS, not bases (v6's SUB1 for L=100 was 99,
+//     same code as 100 hence useless; the useful shorter length is 98, the top
+//     of the code below). Plus a third sub-length. Measured: -1,193 B on big4.
+//   * K 6 -> 12 Pareto pairs per position (DP is cheap; the chain walk is the
+//     cost, and it is paid once). Measured: -1,016 B on big4, ~free in time.
+//   * Large-stream chain 128 -> 256. Measured: -1,622 B on big4.
+//   * Re-parse per part with per-part tables (3 passes), kept only when the
+//     part's bit cost drops. Measured: -322 B on big4. (Splitting alone,
+//     without re-parse, had already plateaued: depth 2 adds ~nothing.)
+//   * Chain by form: palette forms keep 1024, other small streams 512.
+//   * zlib-9 fallback only when opt looks weak (opt > 0.92 * screen z6).
+//   * CUT (measured): stale-break, hash4, hash 18/19, filter tie-breaker
+//     (zlib-6 ranks correctly under this encoder on all 8 instances).
+//   * v6 scored 738,267 live; v7 must beat it clearly to be submitted.
+
 // make.fun bounty "Squeeze screenshots into the smallest PNG, 27 November
 // 2026". Node 22, no dependencies, no I/O outside /input, /output, /bot and
 // /tmp, no clock, no randomness, no environment reads as a source of
@@ -806,19 +822,27 @@ function collectPairs(data, bs, be, state, maxChain, K, bufs) {
 }
 
 // Sub-lengths: for a match of length L, the useful shorter lengths are the
-// largest length-code bases below L (where the match cost drops discretely).
-// Precomputed once: SUB1[L], SUB2[L] = the two largest LEN_BASE values < L.
-const SUB1 = new Int16Array(259);
-const SUB2 = new Int16Array(259);
+// LARGEST lengths of each length-code below L (a code's top: base + 2^extra - 1).
+// Within one length-code every length costs the same (same code + same number
+// of extra bits), so the longest length of a code dominates all shorter ones
+// in that code. (v6 used the code BASES instead — e.g. for L=100 it tried 99,
+// same code as 100 hence useless, and 83, dominated by 98 at the same cost.)
+// Precomputed once: SUB1T/SUB2T/SUB3T[L] = the three largest code-tops < L.
+const CODE_TOP = new Int16Array(29);
+for (let c = 0; c < 29; c++) CODE_TOP[c] = LEN_BASE[c] + (1 << LEN_EXTRA[c]) - 1;
+const SUB1T = new Int16Array(259);
+const SUB2T = new Int16Array(259);
+const SUB3T = new Int16Array(259);
 for (let L = 3; L <= 258; L++) {
-  let s1 = 0, s2 = 0;
+  let s1 = 0, s2 = 0, s3 = 0;
   for (let b = 0; b < 29; b++) {
-    const bl = LEN_BASE[b];
-    if (bl >= L) break;
-    s2 = s1; s1 = bl;
+    const t = CODE_TOP[b];
+    if (t >= L) break;
+    s3 = s2; s2 = s1; s1 = t;
   }
-  SUB1[L] = s1;
-  SUB2[L] = s2;
+  SUB1T[L] = s1;
+  SUB2T[L] = s2;
+  SUB3T[L] = s3;
 }
 
 function relaxMatch(cost, endLen, endDist, i, L, D, ci, litBits, distBits) {
@@ -828,8 +852,12 @@ function relaxMatch(cost, endLen, endDist, i, L, D, ci, litBits, distBits) {
 
 // Forward DP over the cached Pareto pairs, with integer (bit) costs.
 // litBits/distBits are Uint8Array code lengths. Returns tokens like optimalParse.
-// opts.subLens: 0 = pairs only; 1-2 = also relax the top sub-lengths per pair.
-function dpParse(data, bs, be, pairs, K, litBits, distBits, scratch, subLens) {
+// subLens: 0 = pairs only; 1-3 = also relax the top sub-lengths per pair.
+// pairBase: pairs are indexed by (g - pairBase); for a whole block it equals
+// bs, for a re-parsed part it is the block start. Match lengths are capped
+// at (be - g) so a part's tokens never cross the part boundary.
+function dpParse(data, bs, be, pairs, K, litBits, distBits, scratch, subLens, pairBase) {
+  if (pairBase === undefined) pairBase = bs;
   const n = be - bs;
   const { count, len, dist } = pairs;
   const cost = scratch.cost;
@@ -845,19 +873,27 @@ function dpParse(data, bs, be, pairs, K, litBits, distBits, scratch, subLens) {
     const g = bs + i;
     const lc = ci + litBits[data[g]];
     if (lc < cost[i + 1]) { cost[i + 1] = lc; endLen[i + 1] = 1; endDist[i + 1] = 0; }
-    const cnt = count[i];
-    const base = i * K;
+    const pi = g - pairBase;
+    const cnt = count[pi];
+    const base = pi * K;
+    const maxL = be - g;
     for (let k = 0; k < cnt; k++) {
-      const L = len[base + k];
+      let L = len[base + k];
+      if (L > maxL) L = maxL;
+      if (L < 3) continue;
       const D = dist[base + k];
       relaxMatch(cost, endLen, endDist, i, L, D, ci, litBits, distBits);
       if (subLens >= 1) {
-        const s1 = SUB1[L];
+        const s1 = SUB1T[L];
         if (s1 >= 3) relaxMatch(cost, endLen, endDist, i, s1, D, ci, litBits, distBits);
       }
       if (subLens >= 2) {
-        const s2 = SUB2[L];
+        const s2 = SUB2T[L];
         if (s2 >= 3) relaxMatch(cost, endLen, endDist, i, s2, D, ci, litBits, distBits);
+      }
+      if (subLens >= 3) {
+        const s3 = SUB3T[L];
+        if (s3 >= 3) relaxMatch(cost, endLen, endDist, i, s3, D, ci, litBits, distBits);
       }
     }
   }
@@ -894,6 +930,25 @@ function dpParse(data, bs, be, pairs, K, litBits, distBits, scratch, subLens) {
   return tokens;
 }
 
+// Tables for the next DP pass, built from the previous pass's tokens.
+// Zero lengths are patched to fixed-Huffman (never 0 — a zero cost makes
+// the DP think the symbol is free and the parse collapses).
+function tablesFromTokens(tokens) {
+  const stats = tokenStats(tokens, FIXED_LIT_LEN, FIXED_DIST_LEN);
+  let ll = huffmanLengths(stats.freqLit, 15);
+  let dl = huffmanLengths(stats.freqDist, 15);
+  if (ll === null) ll = FIXED_LIT_LEN;
+  if (dl === null) dl = FIXED_DIST_LEN;
+  ll = ll.slice();
+  dl = dl.slice();
+  for (let i = 0; i < 288; i++) if (ll[i] === 0) ll[i] = FIXED_LIT_LEN[i];
+  for (let i = 0; i < 32; i++) if (dl[i] === 0) dl[i] = FIXED_DIST_LEN[i];
+  let anyDist = false;
+  for (let i = 0; i < 30; i++) if (dl[i] > 0) anyDist = true;
+  if (!anyDist) { dl[0] = 1; }
+  return { litBits: ll, distBits: dl };
+}
+
 // One block: collect Pareto pairs once, then DP passes. Pass 1 uses fixed
 // Huffman costs; later passes use the tables built from the previous pass.
 function parseBlock(data, bs, be, state, opts, pairBufs, scratch) {
@@ -902,27 +957,39 @@ function parseBlock(data, bs, be, state, opts, pairBufs, scratch) {
   let distBits = FIXED_DIST_LEN;
   let tokens = dpParse(data, bs, be, pairBufs, opts.K, litBits, distBits, scratch, opts.subLens || 0);
   for (let pass = 1; pass < opts.passes; pass++) {
-    const stats = tokenStats(tokens, FIXED_LIT_LEN, FIXED_DIST_LEN);
-    let ll = huffmanLengths(stats.freqLit, 15);
-    let dl = huffmanLengths(stats.freqDist, 15);
-    if (ll === null) ll = FIXED_LIT_LEN;
-    if (dl === null) dl = FIXED_DIST_LEN;
-    // A symbol unused in the previous pass has length 0, which would make
-    // the DP think it is FREE and emit it everywhere. Patch every zero
-    // length to the fixed-Huffman length: a conservative (never zero) cost
-    // estimate for symbols the previous parse did not use.
-    ll = ll.slice();
-    dl = dl.slice();
-    for (let i = 0; i < 288; i++) if (ll[i] === 0) ll[i] = FIXED_LIT_LEN[i];
-    for (let i = 0; i < 32; i++) if (dl[i] === 0) dl[i] = FIXED_DIST_LEN[i];
-    let anyDist = false;
-    for (let i = 0; i < 30; i++) if (dl[i] > 0) anyDist = true;
-    if (!anyDist) { dl[0] = 1; }
-    litBits = ll;
-    distBits = dl;
+    const t = tablesFromTokens(tokens);
+    litBits = t.litBits;
+    distBits = t.distBits;
     tokens = dpParse(data, bs, be, pairBufs, opts.K, litBits, distBits, scratch, opts.subLens || 0);
   }
   return tokens;
+}
+
+// v7: re-parse one part [ps, pe) of a block with its own cost model, reusing
+// the block's cached Pareto pairs (no new chain walk). Matches are capped at
+// the part end. Returns tokens covering exactly [ps, pe).
+function parsePart(data, ps, pe, pairBufs, blockBs, opts, scratch, passes) {
+  let litBits = FIXED_LIT_LEN;
+  let distBits = FIXED_DIST_LEN;
+  let tokens = dpParse(data, ps, pe, pairBufs, opts.K, litBits, distBits, scratch, opts.subLens || 0, blockBs);
+  for (let pass = 1; pass < passes; pass++) {
+    const t = tablesFromTokens(tokens);
+    litBits = t.litBits;
+    distBits = t.distBits;
+    tokens = dpParse(data, ps, pe, pairBufs, opts.K, litBits, distBits, scratch, opts.subLens || 0, blockBs);
+  }
+  return tokens;
+}
+
+// Byte length covered by tokens[a..b).
+function partByteRange(tokens, a, b) {
+  let bytes = 0;
+  for (let t = a; t < b; t++) {
+    const d = tokens[t * 4 + 2];
+    if (d < 0) bytes += 1;
+    else bytes += LEN_BASE[tokens[t * 4] - 257] + tokens[t * 4 + 1];
+  }
+  return bytes;
 }
 
 // Count token frequencies and the token bit cost under given code lengths.
@@ -1226,7 +1293,18 @@ function deflateV6(data, opts) {
       const cuts = findSplits(tokens, 0, tokens.length >> 2, splitDepth);
       const bounds = [0, ...cuts, tokens.length >> 2];
       for (let p = 0; p < bounds.length - 1; p++) {
-        const part = tokens.subarray(bounds[p] * 4, bounds[p + 1] * 4);
+        let part = tokens.subarray(bounds[p] * 4, bounds[p + 1] * 4);
+        if (opts.reparse && bounds.length > 2) {
+          // Byte range of this part within the block.
+          let ps = bs;
+          for (let q = 0; q < bounds[p]; q++) {
+            const d = tokens[q * 4 + 2];
+            ps += d < 0 ? 1 : LEN_BASE[tokens[q * 4] - 257] + tokens[q * 4 + 1];
+          }
+          const pe = ps + partByteRange(tokens, bounds[p], bounds[p + 1]);
+          const retok = parsePart(data, ps, pe, pairBufs, bs, opts, scratch, opts.reparsePasses || 2);
+          if (rangeCost(retok).bits < rangeCost(part).bits) part = retok;
+        }
         emitRange(bw, part, isFinal && p === bounds.length - 2);
       }
     }
@@ -1262,30 +1340,50 @@ const OPTIMAL_BYTE_BUDGET = 24 * 1024 * 1024;
 
 function squeezeImage(rgba, width, height) {
   let best = null;
+  let bestScreen = 0; // zlib-6 size of the winning filtered stream (no overhead)
   for (const form of candidateForms(rgba)) {
     const overhead = overheadBytes(form);
     for (const choice of form.filters) {
       const filtered = applyFilters(form.samples, width, height, form.bpp, choice);
-      const size = deflateSync(filtered, SCREEN_OPTS).length + overhead;
-      if (best === null || size < best.size) best = { form, filtered, size };
+      const screen = deflateSync(filtered, SCREEN_OPTS).length;
+      const size = screen + overhead;
+      if (best === null || size < best.size) {
+        best = { form, filtered, size };
+        bestScreen = screen;
+      }
     }
   }
-  let idat = deflateSync(best.filtered, { level: 9, memLevel: 9 });
+  let idat = null;
   if (optimalBytesUsed + best.filtered.length <= OPTIMAL_BYTE_BUDGET) {
     optimalBytesUsed += best.filtered.length;
-    // Hybrid chain budget (see header): deep chain for small filtered
-    // streams, short chain for large ones.
+    // Chain budget (measured): deep chain for large streams (256), deeper
+    // for small ones — palette forms keep 1024 (flat runs need far matches),
+    // other small streams drop to 512 (saves ~2.7 s for ~580 B on practice).
+    const small = best.filtered.length <= 1048576;
+    const maxChain = small ? (best.form.colourType === 3 ? 1024 : 512) : 256;
     const opt = deflateV6(best.filtered, {
       hashBits: 17,
-      maxChain: best.filtered.length <= 1048576 ? 1024 : 128,
-      K: 6,
+      maxChain,
+      K: 12,
       passes: 4,
-      subLens: 2,
+      subLens: 3,
       splitStep: 8192,
       splitMin: 4096,
       splitDepth: 1,
+      reparse: true,
+      reparsePasses: 3,
     });
-    if (opt.length < idat.length) idat = opt;
+    idat = opt;
+    // zlib-9 fallback only when the optimal parse looks weak: on practice
+    // opt beats z9 by >=1,300 B on all 8 instances (opt/z6 <= 0.927), so
+    // skipping it saves ~1 s; the check below keeps the insurance for any
+    // scored instance where opt comes out unusually weak.
+    if (opt.length > 0.92 * bestScreen) {
+      const z9 = deflateSync(best.filtered, { level: 9, memLevel: 9 });
+      if (z9.length < idat.length) idat = z9;
+    }
+  } else {
+    idat = deflateSync(best.filtered, { level: 9, memLevel: 9 });
   }
   return encodeForm(width, height, best.form, idat);
 }
