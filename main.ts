@@ -1,4 +1,46 @@
-// png-squeeze-01-v15 — lossless PNG re-encoder for 1280x720 screenshots.
+// png-squeeze-01-v17 — lossless PNG re-encoder for 1280x720 screenshots.
+// v17 changes vs v15 (all measured on v15's exact streams via the WASM
+// harness in exp-v17, CPU-timed; full-entry grade-local + wall runs in
+// VERIFICATION-v17.md):
+//   * THE v17 lever — deepChain coveredChain 256 -> 512: covered
+//     positions (a shifted match >= 32 long already covers this spot)
+//     hold ~92% of the deepening gain (v16 probe-c3). The chain curve
+//     on the two large filter-0 banded streams: i002 -526/-552/-639/
+//     -792/-822 B and i007 -86/-700/-890/-1,280/-1,895 B at coveredChain
+//     512/640/768/896/1024. 640 buys +835 pts more than 512, but the
+//     full entry at 640 measures 32.5-33.3 s user CPU — inside the
+//     timeout grey zone (v5 passed at 32.2 s, v8 timed out at ~34 s),
+//     so 512 is the safe level (entry wall ~= v15's own 31.0-31.8 s).
+//     576 is a dead level (i007 -131 B, barely above 512's -86 B — the
+//     i007 jump lives at depth ~580-640). Property-based (large +
+//     filter-0 + banded), so it applies to any i002/i007-type stream
+//     on the final set.
+//   * Funding trims (all measured, WASM DP passes are cheap — the chain
+//     walk dominates, so a pass costs only ~0.1 s): passes 5 -> 4
+//     everywhere except trim3 (i003 stays 2) and reparsePasses 6 -> 5
+//     (small) / 5 -> 4 (large). Combined: -323 pts for -2.14 s CPU.
+//     Two of the four trims are FREE gains on the practice set
+//     (i005 passes 5->4: -12 B; i008 passes 5->4: -1 B) — the rest
+//     cost <= 16 B per stream.
+//   * CUT (measured, v17): maxChain 64 -> 96/128 on unigram streams
+//     (chains already exhausted: -6/-4 B on i003, +1/-1 B on i006);
+//     hashBits 19/20 (byte-identical on all 4 large streams, no time
+//     saving — there are no false 3-byte collisions to remove);
+//     blockBytes 512K -> 256K on large (+203/+206/+486/+537 B WORSE);
+//     splitDepth 3 (byte-identical); subLensFinal 5 (byte-identical);
+//     finer splits 2048/1024 on large (noise: -1/-11/+19 B); L1
+//     screen (picks a different filter/band on 5/8 instances —
+//     zlib-1 is too coarse to see the 0.5-2% banding gains, and it
+//     only saves ~1.1 s of the ~7.2 s screening anyway);
+//     breakAt 256 -> 128 / 128 -> 64 (sells bytes at 900+ pts/s —
+//     worse than the covered-chain buying rate, so a net loss);
+//     coveredChain 1024 on unigram large (i003 +274 pts but i006
+//     only +48, combined 97 pts/s — no wall for it); palette
+//     coveredChain 4096 and grey-f0-small 2048 (+423/+81 pts but
+//     +2.01/+0.34 s — no wall left after the deepChain buy).
+//   * v16 was an honest negative (no entry built): palette order x Sub
+//     filter, unigram filter iteration, chain-8192 and bucket-array
+//     hashwalk all measured dead/too expensive — see VERIFICATION-v16.md.
 // v15 changes vs v14 (all measured in the ENTRY, grade-local + direct runs;
 // grade-local 773,804 (+2,363); wall 31.7-31.9 s — see VERIFICATION-v15.md):
 //   * Band-5 fallback for large brute streams (THE v15 lever, -1,982 B on
@@ -1872,8 +1914,11 @@ function squeezeImage(rgba, width, height) {
     const unigram = large && best.choice === 'brute';
     // v11: deep chain for large filter-0 banded streams (i002/i007-type):
     // uncovered positions walk the full 1024, covered positions (shifted
-    // match already >= 32 long) are capped at 256 — keeps most of the
-    // chain-1024 gain for ~1/4 of its time (measured: 884 pts/s).
+    // match already >= 32 long) are capped at 512 in v17 (was 256) — the
+    // covered-chain curve is steep (i002 -526 B, i007 -86 B at 512;
+    // 640 buys +835 pts more but the full entry then measures
+    // 32.5-33.3 s user CPU, inside the timeout grey zone: v5 passed
+    // at 32.2 s, v8 timed out at ~34 s — so 512 is the safe level).
     // baseChain is the v9-rule chain; a unigram stream walks only 64 steps
     // at uncovered positions, but covered positions keep the v9-rule depth
     // (the shift pair's source lives far back in the chain — measured:
@@ -1903,7 +1948,7 @@ function squeezeImage(rgba, width, height) {
       hashBits: 18,
       maxChain: deepChain ? 1024 : maxChain,
       K: large ? 40 : 48,
-      passes: small ? 5 : (trim3 ? 2 : 5),
+      passes: small ? 4 : (trim3 ? 2 : 4),
       subLens: 3,
       // v13: subLensFinal=4 ALSO on large filter-0 banded (deep-chain)
       // streams (batch 7: i002+i007 hold -332 B of the -488 B slf4-all
@@ -1927,11 +1972,11 @@ function squeezeImage(rgba, width, height) {
       splitMin: small ? 2048 : (unigram && best.form.colourType === 2 ? 1024 : 2048),
       splitDepth: 2,
       reparse: true,
-      reparsePasses: small ? 6 : 5,
+      reparsePasses: small ? 5 : 4,
       initTables: unigram ? 'unigram' : 'fixed',
       blockBytes,
       coveredThresh: deepChain ? 32 : 3,
-      coveredChain: deepChain ? 256 : baseChain,
+      coveredChain: deepChain ? 512 : baseChain,
       breakAt: deepChain ? 256 : 128,
     });
     idat = opt;
