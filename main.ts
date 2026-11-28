@@ -1,4 +1,39 @@
-// png-squeeze-01-v14 — lossless PNG re-encoder for 1280x720 screenshots.
+// png-squeeze-01-v15 — lossless PNG re-encoder for 1280x720 screenshots.
+// v15 changes vs v14 (all measured in the ENTRY, grade-local + direct runs;
+// grade-local 773,804 (+2,363); wall 31.7-31.9 s — see VERIFICATION-v15.md):
+//   * Band-5 fallback for large brute streams (THE v15 lever, -1,982 B on
+//     i006): when band45 misses the 0.5% screen gate, re-try the gate at
+//     band22/band5 and apply the better screen if it clears 0.5%. The
+//     screen UNDERESTIMATES banding on rich unigram streams (i006: b45
+//     screen gain 0.36%, b5 0.56%; optimal encoder: band5 -1,982 B,
+//     band22 -1,759 B, band45 -1,853 B vs unbanded). Finer than 5 does
+//     not help (band3/band2 screens worse on i006/i003). Only reached
+//     when b45 fails, so it costs ~0.4 s and only on i006-type streams.
+//     The other large streams keep their picks (screen ranking == optimal
+//     ranking there: i002 band90, i003 band22, i007 band45 — verified by
+//     running the optimal encoder on every band height).
+//   * Large passes 3 -> 5 + reparsePasses 3 -> 5: -435 B entry
+//     (i002 -81, i003 -129, i006 -21, i007 -204) for ~+1.8 s. Split
+//     measured: passes 3->5 is -119 B on i007 but only -5 B on i002;
+//     reparse 3->5 is -65/-80 B on i002/i007. Both kept (no clean trim).
+//   * Palette chain 1024 -> 2048: -124 B (i001 -79, i005 -45) for ~+1.0 s.
+//     v12 CUT this in the JS era (+3 s on i005); the WASM port changed
+//     the economics (chain walk 1.6x faster). KEEP.
+//   * Small grey filter-0 chain 1024 -> 1536: -93 B on i008 for ~+0.4 s.
+//     Grey BRUTE stays 768 (1536 there is -69 B for +1.8 s — CUT).
+//   * CUT (measured, v15): palette filter search (filter 0 wins by
+//     700-2,100 B over 1/2/4/minsum/brute on i001/i005); 'minsum' filter
+//     (never wins the screen anywhere); band11/band5 on i002/i003/i007
+//     (screens worse than the current picks); subLens=4 on non-final
+//     passes (i007 +22 B WORSE, +1.2-2.2 s per large instance); small
+//     passes 5 -> 8 (net +7 B worse); large K 40 -> 48 (net +15 B
+//     worse); i003 passes 2 -> 3 (+5 B worse); joint split<->reparse
+//     convergence loop NOT built (v13 measured the whole joint resplit
+//     at -5/-29 B — not worth a WASM change at this wall).
+//   * Wall: direct 31.7-31.9 s (user 31.5-31.8 s), RSS 352-403 MiB —
+//     inside the ~32 s hard limit but with almost no margin (v5/v7
+//     passed live at ~32 s local; v8 at ~34 s timed out). See
+//     VERIFICATION-v15.md for the honest timeout-risk assessment.
 // v14 changes vs v13 (WASM architecture break — see VERIFICATION-v14.md):
 //   * The optimal-parse deflate core (collectPairs/dpParse/rangeCost/
 //     findSplits/emit, i.e. deflateV6) now runs in WebAssembly: the JS core
@@ -1793,6 +1828,25 @@ function squeezeImage(rgba, width, height) {
       bestScreen = sBand;
       best.size = sBand + overheadBytes(best.form);
       banded = true;
+    } else if (best.choice === 'brute') {
+      // v15: b45 missed the 0.5% gate, but a finer band can still clear it
+      // (measured: i006 b45 gain 0.36%, b22 0.42%, b5 0.56%; the optimal
+      // encoder says band5 is -1,982 B vs unbanded, band22 -1,759 B —
+      // the screen UNDERESTIMATES banding on rich unigram streams, so
+      // the gate must be re-tried at the finer heights, not just b45).
+      // Only reached when b45 fails, so the extra builds cost ~0.4 s
+      // and only on streams like i006. Pick the better screen of b22/b5.
+      const b22 = bandedStream(bestStreams, width, height, best.form.bpp, 22);
+      const s22 = deflateSync(b22, SCREEN_OPTS).length;
+      const b5 = bandedStream(bestStreams, width, height, best.form.bpp, 5);
+      const s5 = deflateSync(b5, SCREEN_OPTS).length;
+      const sFine = Math.min(s22, s5);
+      if (bestScreen - sFine >= 0.005 * bestScreen) {
+        best.filtered = s5 <= s22 ? b5 : b22;
+        bestScreen = sFine;
+        best.size = sFine + overheadBytes(best.form);
+        banded = true;
+      }
     }
   }
   let idat = null;
@@ -1834,8 +1888,8 @@ function squeezeImage(rgba, width, height) {
     // (batch 11: -63 pts for -0.4 s DP; reparse 5 saves ~0 s, kept 6).
     // coveredChain follows maxChain — never lower it (long matches live
     // at covered positions).
-    const smallChain = best.form.colourType === 3 ? 1024
-      : (best.choice === 0 ? 1024 : 768);
+    const smallChain = best.form.colourType === 3 ? 2048
+      : (best.choice === 0 ? 1536 : 768);
     const baseChain = small
       ? smallChain
       : (banded ? 256 : (best.choice === 0 ? 512 : 256));
@@ -1849,7 +1903,7 @@ function squeezeImage(rgba, width, height) {
       hashBits: 18,
       maxChain: deepChain ? 1024 : maxChain,
       K: large ? 40 : 48,
-      passes: small ? 5 : (trim3 ? 2 : 3),
+      passes: small ? 5 : (trim3 ? 2 : 5),
       subLens: 3,
       // v13: subLensFinal=4 ALSO on large filter-0 banded (deep-chain)
       // streams (batch 7: i002+i007 hold -332 B of the -488 B slf4-all
@@ -1873,7 +1927,7 @@ function squeezeImage(rgba, width, height) {
       splitMin: small ? 2048 : (unigram && best.form.colourType === 2 ? 1024 : 2048),
       splitDepth: 2,
       reparse: true,
-      reparsePasses: small ? 6 : 3,
+      reparsePasses: small ? 6 : 5,
       initTables: unigram ? 'unigram' : 'fixed',
       blockBytes,
       coveredThresh: deepChain ? 32 : 3,
